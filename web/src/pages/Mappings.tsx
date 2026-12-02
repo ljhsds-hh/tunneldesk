@@ -8,6 +8,7 @@ import {
   IconGrip,
   IconPlus,
   IconPorts,
+  IconRefresh,
   IconSearch,
   IconShield,
   IconTrash,
@@ -94,6 +95,10 @@ export function MappingsPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<Mapping | null>(null);
   const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState<string | null>(null);
+  const [health, setHealth] = useState<
+    Record<string, { ok: boolean; ms: number; message: string; target: string }>
+  >({});
 
   const [collapsed, setCollapsed] = useState<string[]>(readCollapsed);
   const [renaming, setRenaming] = useState<{ from: string; value: string } | null>(null);
@@ -171,6 +176,20 @@ export function MappingsPage() {
     setFormError(null);
     setDrawerOpen(true);
   };
+
+  useEffect(() => {
+    if (!snap) return;
+    let id: string | null = null;
+    try {
+      id = sessionStorage.getItem('tunneldesk.edit-mapping');
+      if (id) sessionStorage.removeItem('tunneldesk.edit-mapping');
+    } catch {
+      /* storage may be unavailable in private mode */
+    }
+    if (!id) return;
+    const mapping = snap.mappings.find((item) => item.id === id);
+    if (mapping) openEdit(mapping);
+  }, [snap]);
 
   const submit = async () => {
     const localPort = Number(form.localPort);
@@ -408,6 +427,28 @@ export function MappingsPage() {
     void reorderGroups(dragged, name, before);
   };
 
+  const testMapping = async (mapping: Mapping) => {
+    if (testing) return;
+    setTesting(mapping.id);
+    try {
+      const result = await api.testMapping(mapping.id);
+      setHealth((prev) => ({
+        ...prev,
+        [mapping.id]: { ...result, target: `${mapping.targetHost}:${mapping.targetPort}` },
+      }));
+      toast(
+        result.ok
+          ? `「${mapping.name}」可达 · ${result.ms}ms`
+          : `「${mapping.name}」不可达：${result.message}`,
+        result.ok ? 'ok' : 'error',
+      );
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    } finally {
+      setTesting(null);
+    }
+  };
+
   const renderCard = (mapping: Mapping, showGroup: boolean, canDrag: boolean) => {
     const runtime = mapping.runtime;
     const series = history.mappings[mapping.id] ?? { down: [], up: [] };
@@ -433,6 +474,13 @@ export function MappingsPage() {
           <h3>{mapping.name}</h3>
           {showGroup ? <Badge tone="neutral">{groupLabel(normalizeGroupName(mapping.group))}</Badge> : null}
           <div className="mapping__actions">
+            <IconButton
+              label="测试连通性"
+              onClick={() => void testMapping(mapping)}
+              disabled={testing !== null}
+            >
+              {testing === mapping.id ? <span className="spinner" /> : <IconRefresh size={15} />}
+            </IconButton>
             <IconButton label="编辑" onClick={() => openEdit(mapping)}>
               <IconEdit size={15} />
             </IconButton>
@@ -490,6 +538,13 @@ export function MappingsPage() {
             {mapping.enabled ? (runtime.listening ? '监听中' : '等待隧道') : '已停用'}
           </span>
           <div className="mapping__badges">
+            {health[mapping.id] && health[mapping.id].target === `${mapping.targetHost}:${mapping.targetPort}` ? (
+              <span title={health[mapping.id].message}>
+                <Badge tone={health[mapping.id].ok ? 'ok' : 'warn'} dot>
+                  {health[mapping.id].ok ? `可达 ${health[mapping.id].ms}ms` : '不可达'}
+                </Badge>
+              </span>
+            ) : null}
             {mapping.syncFirewall && isBLocalTarget(mapping.targetHost) ? (
               <Badge tone="neutral">
                 <IconShield size={12} /> 防火墙同步

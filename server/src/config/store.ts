@@ -75,6 +75,10 @@ function coerceHost(value: unknown): HostConfig | null {
     keyPath: String(host.keyPath),
     keyComment: String(host.keyComment ?? 'tunneldesk'),
     hostKeyFingerprint: host.hostKeyFingerprint ?? null,
+    keyPassphraseCipher:
+      typeof host.keyPassphraseCipher === 'string' && host.keyPassphraseCipher.trim()
+        ? host.keyPassphraseCipher.trim()
+        : null,
     createdAt: String(host.createdAt ?? new Date().toISOString()),
     updatedAt: String(host.updatedAt ?? new Date().toISOString()),
   };
@@ -102,6 +106,8 @@ export function coerceBastion(value: unknown): BastionProfile | null {
     ...validated,
     rdpPasswordCipher: cipher,
     autoStartTunnel: input.autoStartTunnel === undefined ? true : Boolean(input.autoStartTunnel),
+    // 旧配置没有该字段，默认保持单屏，避免升级后行为突变。
+    rdpUseAllMonitors: input.rdpUseAllMonitors === true,
     updatedAt: String(input.updatedAt ?? new Date().toISOString()),
   };
 }

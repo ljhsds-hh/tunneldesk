@@ -15,7 +15,11 @@ export interface ConnectOptions {
   privateKeyPath?: string;
   privateKeyPem?: string;
   password?: string;
+  /** 私钥口令；仅用于带口令的已有私钥。 */
+  passphrase?: string;
   readyTimeoutMs?: number;
+  /** 已保存的主机指纹；不为空时，握手阶段必须完全匹配。 */
+  expectedFingerprint?: string | null;
 }
 
 export interface ConnectResult {
@@ -23,17 +27,31 @@ export interface ConnectResult {
   hostKeyFingerprint: string | null;
 }
 
+/** Thrown when the server presents a different host key than the stored one. */
+export class HostKeyMismatchError extends Error {
+  readonly code = 'HOST_KEY_MISMATCH';
+
+  constructor(
+    readonly expected: string,
+    readonly actual: string,
+  ) {
+    super(`主机指纹已变更（旧 ${expected}，新 ${actual}）`);
+    this.name = 'HostKeyMismatchError';
+  }
+}
+
 /** Connects once and resolves when the transport is ready to open channels. */
 export function connectClient(options: ConnectOptions): Promise<ConnectResult> {
   return new Promise((resolve, reject) => {
     const client = new Client();
     let fingerprint: string | null = null;
+    let mismatch: { expected: string; actual: string } | null = null;
     let settled = false;
 
     const finish = (error?: Error) => {
       if (settled) return;
       settled = true;
-      if (error) reject(error);
+      if (error) reject(mismatch ? new HostKeyMismatchError(mismatch.expected, mismatch.actual) : error);
       else resolve({ client, hostKeyFingerprint: fingerprint });
     };
 
@@ -46,6 +64,11 @@ export function connectClient(options: ConnectOptions): Promise<ConnectResult> {
       keepaliveCountMax: 3,
       hostVerifier: (key: Buffer) => {
         fingerprint = `SHA256:${createHash('sha256').update(key).digest('base64').replace(/=+$/, '')}`;
+        const expected = options.expectedFingerprint?.trim();
+        if (expected && fingerprint !== expected) {
+          mismatch = { expected, actual: fingerprint };
+          return false;
+        }
         return true;
       },
     };
@@ -53,6 +76,7 @@ export function connectClient(options: ConnectOptions): Promise<ConnectResult> {
     if (options.privateKeyPem) config.privateKey = options.privateKeyPem;
     else if (options.privateKeyPath) config.privateKey = fs.readFileSync(options.privateKeyPath);
     if (options.password) config.password = options.password;
+    if (options.passphrase) config.passphrase = options.passphrase;
 
     client.once('ready', () => finish());
     client.once('error', (error: Error) => finish(error));
@@ -106,11 +130,18 @@ export function execOnClient(client: Client, command: string, timeoutMs = 15000)
 /**
  * Encodes a PowerShell script as -EncodedCommand, eliminating all quoting and
  * escaping problems when the command travels over SSH.
+ *
+ * `[Console]::OutputEncoding` is forced to UTF-8 so Chinese error text does not
+ * arrive as OEM-codepage mojibake; a host without a console simply keeps its
+ * default encoding instead of failing the command.
  */
 export function powershell(script: string): string {
   // Progress records are serialized as CLIXML stderr when output is redirected.
   // They are not errors and would otherwise pollute the UI.
-  const wrapped = `$ProgressPreference = 'SilentlyContinue'; ${script}`;
+  const wrapped =
+    "$ProgressPreference = 'SilentlyContinue'; " +
+    'try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}; ' +
+    script;
   const encoded = Buffer.from(wrapped, 'utf16le').toString('base64');
   return `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${encoded}`;
 }

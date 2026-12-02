@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { api, formatDuration } from '../api';
-import { IconBolt, IconClock, IconLock, IconMoon, IconServer, IconSun } from '../icons';
+import { IconBolt, IconClock, IconLock, IconMoon, IconServer, IconShield, IconSun } from '../icons';
 import { Badge, Button, Card, CopyButton, Field, PageHeader, Toggle } from '../ui';
 import { useApp } from '../App';
 import { APP_VERSION } from '../version';
@@ -40,6 +40,16 @@ export function SettingsPage() {
     } finally {
       setSaving(false);
     }
+  };
+
+  const exportDiagnostics = () => {
+    const anchor = document.createElement('a');
+    anchor.href = '/api/diagnostics';
+    anchor.download = '';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    toast('诊断包已开始下载', 'info');
   };
 
   return (
@@ -165,6 +175,27 @@ export function SettingsPage() {
           <p>
             删除配置目录会同时清除密钥与所有映射；如需迁移到另一台 A，只需复制该目录并重新确认 B 的主机指纹。
           </p>
+        </div>
+      </Card>
+
+      <Card className="panel">
+        <div className="card-head">
+          <div>
+            <h3>诊断</h3>
+            <p>排障时导出一份可分享的运行状态</p>
+          </div>
+          <IconShield size={16} className="muted" />
+        </div>
+        <div className="settings-toggle">
+          <div>
+            <strong>导出诊断包</strong>
+            <p>
+              单个 JSON 文件，包含链路、映射、代理、防火墙与最近日志；Bastion 配置、密钥路径与密码类字段会自动打码。
+            </p>
+          </div>
+          <Button variant="secondary" onClick={exportDiagnostics}>
+            导出 JSON
+          </Button>
         </div>
       </Card>
 

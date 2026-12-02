@@ -1,7 +1,9 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { HostConfig } from '../types.js';
 import { ensureDir } from '../util/paths.js';
+import { decryptPassword } from '../bastion/dpapi.js';
 
 export interface GeneratedKeyPair {
   privateKeyPath: string;
@@ -64,4 +66,22 @@ export function generateHostKey(keysDir: string, id: string, comment: string): G
   }
   const { publicKey, fingerprint } = openSshPublicKey(privateKey, comment);
   return { privateKeyPath, publicKey, fingerprint };
+}
+
+/** In-memory only: avoids a DPAPI round-trip on every reconnect. */
+const passphraseCache = new Map<string, string>();
+
+/** Reads a stored private key and decrypts its optional DPAPI passphrase. */
+export async function loadHostCredentials(
+  host: Pick<HostConfig, 'keyPath' | 'keyPassphraseCipher'>,
+): Promise<{ privateKey: Buffer; passphrase?: string }> {
+  const privateKey = await fs.promises.readFile(host.keyPath);
+  if (!host.keyPassphraseCipher) return { privateKey };
+
+  const cached = passphraseCache.get(host.keyPassphraseCipher);
+  if (cached !== undefined) return { privateKey, passphrase: cached };
+
+  const passphrase = await decryptPassword(host.keyPassphraseCipher);
+  passphraseCache.set(host.keyPassphraseCipher, passphrase);
+  return { privateKey, passphrase };
 }

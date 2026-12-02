@@ -44,6 +44,7 @@ interface FormState {
   rdpUsername: string;
   rdpPassword: string;
   autoStartTunnel: boolean;
+  rdpUseAllMonitors: boolean;
   clearRdpPassword: boolean;
 }
 
@@ -54,6 +55,7 @@ const EMPTY_FORM: FormState = {
   rdpUsername: '',
   rdpPassword: '',
   autoStartTunnel: true,
+  rdpUseAllMonitors: false,
   clearRdpPassword: false,
 };
 
@@ -130,6 +132,17 @@ function BastionFields({
       ) : null}
       <div className="form__switch">
         <div>
+          <strong>远程桌面使用全部显示器</strong>
+          <p>关闭时只在主显示器打开单个窗口；开启后会话铺满本机所有显示器（mstsc 多屏）。</p>
+        </div>
+        <Toggle
+          checked={value.rdpUseAllMonitors}
+          onChange={(next) => onChange({ rdpUseAllMonitors: next })}
+          label="远程桌面使用全部显示器"
+        />
+      </div>
+      <div className="form__switch">
+        <div>
           <strong>程序启动时自动拉起 50022 隧道</strong>
           <p>关闭后不会自动启动隧道，也不会自动连接 SSH；需要手动点「启动 50022」。</p>
         </div>
@@ -172,6 +185,7 @@ export function BastionCard() {
         rdpUsername: profile.rdpUsername,
         rdpPassword: '',
         autoStartTunnel: profile.autoStartTunnel,
+        rdpUseAllMonitors: profile.rdpUseAllMonitors,
         clearRdpPassword: false,
       });
     }
@@ -204,6 +218,7 @@ export function BastionCard() {
         rdpPassword: form.rdpPassword || undefined,
         clearRdpPassword: form.clearRdpPassword,
         autoStartTunnel: form.autoStartTunnel,
+        rdpUseAllMonitors: form.rdpUseAllMonitors,
       });
       toast('Azure Bastion 配置已保存', 'ok');
       setEditOpen(false);

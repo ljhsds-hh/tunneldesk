@@ -24,9 +24,19 @@ function ruleLine(name: string, direction: 'Inbound' | 'Outbound', port: number,
   return `${name}|${direction}|${enabled ? 'True' : 'False'}|TCP|${port}`;
 }
 
+/** Real PowerShell text when the TunnelDesk group exists but has no members. */
+const NO_RULES_STDERR =
+  "Get-NetFirewallRule : No MSFT_NetFirewallRule objects found with property 'Group' equal to 'TunnelDesk'.";
+
+/** Same failure as it appears in a real remote stderr, including the stable error id. */
+const NO_RULES_STDERR_WITH_ID =
+  `${NO_RULES_STDERR}\n    + FullyQualifiedErrorId : CmdletizationQuery_NotFound_RuleGroup,Get-NetFirewallRule`;
+
 /**
  * Fake B side: answers Get-NetFirewallRule with the given rules, and answers a
  * creation script with one marker per rule it asked for, minus `failNames`.
+ * An empty group makes real PowerShell exit non-zero with ObjectNotFound; only
+ * the list script that guards that error may receive an empty result.
  */
 function makeLink(
   rules: string[] = [],
@@ -40,6 +50,9 @@ function makeLink(
       const script = decode(command);
       scripts.push(script);
       if (script.includes('Get-NetFirewallRule')) {
+        if (rules.length === 0 && !script.includes('CmdletizationQuery_NotFound')) {
+          return { code: 1, stdout: '', stderr: NO_RULES_STDERR };
+        }
         return { code: 0, stdout: rules.join('\r\n'), stderr: '' };
       }
       if (script.includes('New-NetFirewallRule')) {
@@ -221,6 +234,51 @@ describe('FirewallManager.sync batching', () => {
     ]);
     expect(result.added).toBe(0);
     expect(manager.lastError).toContain('未返回规则执行结果');
+  });
+});
+
+describe('FirewallManager empty rule group', () => {
+  it('treats a missing TunnelDesk group as empty instead of a reconciliation error', async () => {
+    const { link, scripts } = makeLink([]);
+    const logger = new Logger({ mirrorToConsole: false });
+    const manager = new FirewallManager(link, logger);
+
+    // Remote-only mappings produce an empty desired set - exactly what the
+    // "立即对账" button sends when no B-side rule was ever created.
+    const result = await manager.sync([]);
+
+    expect(result).toEqual({ added: 0, removed: 0 });
+    expect(manager.lastError).toBeNull();
+    expect(manager.rules).toEqual([]);
+    expect(logger.list().filter((entry) => entry.scope === 'firewall')).toHaveLength(0);
+    const listScript = scripts.find((script) => script.includes('Get-NetFirewallRule')) ?? '';
+    expect(listScript).toContain('CmdletizationQuery_NotFound');
+  });
+
+  it('surfaces a genuine list failure once in the log, not once per list call', async () => {
+    const link = {
+      isOnline: () => true,
+      exec: async () => ({ code: 1, stdout: '', stderr: 'Get-NetFirewallRule : The RPC server is unavailable.' }),
+    } as unknown as SshLink;
+    const logger = new Logger({ mirrorToConsole: false });
+    const manager = new FirewallManager(link, logger);
+    await manager.sync([]);
+
+    expect(manager.lastError).toContain('RPC server is unavailable');
+    const warnings = logger.list().filter((entry) => entry.scope === 'firewall' && entry.level === 'warn');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.message).toContain('RPC server is unavailable');
+  });
+
+  it('falls back to an empty list when PowerShell still reports the empty group as ObjectNotFound', async () => {
+    const link = {
+      isOnline: () => true,
+      exec: async () => ({ code: 1, stdout: '', stderr: NO_RULES_STDERR_WITH_ID }),
+    } as unknown as SshLink;
+    const manager = new FirewallManager(link, new Logger({ mirrorToConsole: false }));
+
+    expect(await manager.list()).toEqual([]);
+    expect(manager.lastError).toBeNull();
   });
 });
 
@@ -416,6 +474,204 @@ describe('App.updateMapping audit trail', () => {
     const before = app.logger.list().length;
     await app.updateMapping('map_x', { name: '数据库' });
     expect(app.logger.list().length).toBe(before);
+
+    await app.shutdown();
+    delete process.env.TUNNELDESK_DATA_DIR;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+});
+
+describe('App.saveBastion multi-monitor flag', () => {
+  it('persists the RDP all-monitors flag and keeps it when other fields change', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-data-'));
+    process.env.TUNNELDESK_DATA_DIR = dataDir;
+    const { App } = await import('../src/app.js');
+    const app = new App();
+
+    const created = await app.saveBastion({
+      name: 'bastion-demo',
+      resourceGroup: 'rg-demo',
+      targetResourceId:
+        '/subscriptions/example/resourceGroups/rg-demo/providers/Microsoft.Compute/virtualMachines/vm-demo',
+      rdpUseAllMonitors: true,
+    });
+    expect(created.rdpUseAllMonitors).toBe(true);
+    expect(app.store.get().bastion?.rdpUseAllMonitors).toBe(true);
+
+    // A partial save (e.g. toggling auto-start) must not reset the flag.
+    const updated = await app.saveBastion({ autoStartTunnel: false });
+    expect(updated.rdpUseAllMonitors).toBe(true);
+    expect(updated.autoStartTunnel).toBe(false);
+
+    const disabled = await app.saveBastion({ rdpUseAllMonitors: false });
+    expect(disabled.rdpUseAllMonitors).toBe(false);
+    expect(app.store.get().bastion?.rdpUseAllMonitors).toBe(false);
+
+    await app.shutdown();
+    delete process.env.TUNNELDESK_DATA_DIR;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+});
+
+describe('App trust and probe helpers', () => {
+  const host: HostConfig = {
+    id: 'host_a',
+    name: 'A',
+    connectionType: 'ssh',
+    host: '10.0.0.1',
+    port: 22,
+    username: 'demo',
+    keyPath: 'C:\\Users\\demo\\.ssh\\id_tunneldesk',
+    keyComment: 'tunneldesk@host_a',
+    hostKeyFingerprint: 'SHA256:old',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  it('trusts only the fingerprint observed by the live link', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-data-'));
+    process.env.TUNNELDESK_DATA_DIR = dataDir;
+    const { App } = await import('../src/app.js');
+    const app = new App();
+    await app.store.update((draft) => {
+      draft.hosts = [{ ...host }];
+      draft.activeHostId = host.id;
+    });
+
+    vi.spyOn(app.link, 'info').mockReturnValue({
+      state: 'error',
+      hostId: host.id,
+      endpoint: `${host.host}:${host.port}`,
+      since: null,
+      lastError: '指纹变更',
+      reconnectAttempt: 0,
+      fingerprint: 'SHA256:old',
+      hostKeyMismatch: { expected: 'SHA256:old', actual: 'SHA256:new' },
+    });
+    const connect = vi.spyOn(app.link, 'connect').mockResolvedValue(undefined);
+
+    const result = await app.trustHostFingerprint(host.id);
+    expect(result.fingerprint).toBe('SHA256:new');
+    expect(app.store.getHost(host.id)?.hostKeyFingerprint).toBe('SHA256:new');
+    expect(connect).toHaveBeenCalled();
+
+    await app.shutdown();
+    delete process.env.TUNNELDESK_DATA_DIR;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('reports a probe success and closes the temporary channel', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-data-'));
+    process.env.TUNNELDESK_DATA_DIR = dataDir;
+    const { App } = await import('../src/app.js');
+    const app = new App();
+    await app.store.update((draft) => {
+      draft.hosts = [{ ...host }];
+      draft.activeHostId = host.id;
+      draft.mappings = [
+        makeMapping({ id: 'map_probe', hostId: host.id, targetHost: '10.0.0.9', targetPort: 1433 }),
+      ];
+    });
+
+    vi.spyOn(app.link, 'isOnline').mockReturnValue(true);
+    const destroy = vi.fn();
+    vi.spyOn(app.link, 'openStream').mockResolvedValue({ destroy } as never);
+
+    const result = await app.testMapping('map_probe');
+    expect(result.ok).toBe(true);
+    expect(result.message).toContain('10.0.0.9:1433');
+    expect(destroy).toHaveBeenCalled();
+
+    await app.shutdown();
+    delete process.env.TUNNELDESK_DATA_DIR;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('returns a readable probe failure instead of throwing', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-data-'));
+    process.env.TUNNELDESK_DATA_DIR = dataDir;
+    const { App } = await import('../src/app.js');
+    const app = new App();
+    await app.store.update((draft) => {
+      draft.hosts = [{ ...host }];
+      draft.activeHostId = host.id;
+      draft.mappings = [
+        makeMapping({ id: 'map_probe', hostId: host.id, targetHost: '10.0.0.9', targetPort: 1433 }),
+      ];
+    });
+
+    vi.spyOn(app.link, 'isOnline').mockReturnValue(true);
+    vi.spyOn(app.link, 'openStream').mockRejectedValue(
+      new Error('无法连接 10.0.0.9:1433（Connection refused）'),
+    );
+
+    const result = await app.testMapping('map_probe');
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain('Connection refused');
+
+    await app.shutdown();
+    delete process.env.TUNNELDESK_DATA_DIR;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('never exposes the stored key passphrase cipher in the snapshot', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-data-'));
+    process.env.TUNNELDESK_DATA_DIR = dataDir;
+    const { App } = await import('../src/app.js');
+    const app = new App();
+    await app.store.update((draft) => {
+      draft.hosts = [{ ...host, keyPassphraseCipher: 'cipher-value' }];
+      draft.activeHostId = host.id;
+    });
+
+    const snapshot = app.snapshot();
+    expect(snapshot.host).not.toBeNull();
+    expect(snapshot.host && 'keyPassphraseCipher' in snapshot.host).toBe(false);
+
+    await app.shutdown();
+    delete process.env.TUNNELDESK_DATA_DIR;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('masks paths and bastion identifiers in the diagnostics export', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-data-'));
+    process.env.TUNNELDESK_DATA_DIR = dataDir;
+    const { App } = await import('../src/app.js');
+    const app = new App();
+    await app.store.update((draft) => {
+      draft.hosts = [{ ...host }];
+      draft.activeHostId = host.id;
+      draft.bastion = {
+        name: 'secret-bastion',
+        resourceGroup: 'secret-rg',
+        targetResourceId: '/subscriptions/secret/resourceGroups/secret/virtualMachines/vm',
+        rdpUsername: 'secret-user',
+        rdpPasswordCipher: null,
+        autoStartTunnel: true,
+        rdpUseAllMonitors: false,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      };
+    });
+    app.logger.info('test', `配置目录 ${app.dataDir()}，Bastion secret-bastion`);
+
+    const artifact = app.diagnosticsArtifact();
+    expect(artifact.filename).toMatch(/^tunneldesk-diagnostics-.*\.json$/);
+    const parsed = JSON.parse(artifact.body) as {
+      snapshot: {
+        dataDir: string;
+        host: { keyPath: string };
+        bastion: { profile: { name: string } };
+        logs: Array<{ message: string }>;
+      };
+    };
+    expect(parsed.snapshot.dataDir).toBe('***');
+    expect(parsed.snapshot.host.keyPath).toBe('***');
+    expect(parsed.snapshot.bastion.profile.name).toBe('***');
+
+    const messages = parsed.snapshot.logs.map((entry) => entry.message).join('\n');
+    expect(messages).not.toContain(app.dataDir());
+    expect(messages).not.toContain('secret-bastion');
+    expect(messages).toContain('***');
 
     await app.shutdown();
     delete process.env.TUNNELDESK_DATA_DIR;

@@ -55,6 +55,7 @@ export function publicBastionProfile(profile: BastionProfile | null): BastionPub
     rdpUsername: profile.rdpUsername,
     hasRdpPassword: Boolean(profile.rdpPasswordCipher),
     autoStartTunnel: profile.autoStartTunnel,
+    rdpUseAllMonitors: profile.rdpUseAllMonitors,
     updatedAt: profile.updatedAt,
   };
 }
@@ -210,6 +211,7 @@ export class BastionManager extends EventEmitter {
           localPort,
           username: profile.rdpUsername,
           passwordCipher: profile.rdpPasswordCipher,
+          useAllMonitors: profile.rdpUseAllMonitors,
         }),
       );
       session.rdpFile = file;

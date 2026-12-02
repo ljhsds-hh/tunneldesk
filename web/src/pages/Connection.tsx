@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ChangeEvent } from 'react';
 import { api, formatRelative, formatSince } from '../api';
 import {
   IconBolt,
@@ -41,11 +41,16 @@ export function ConnectionPage() {
     port: '22',
     username: '',
     password: '',
+    authMode: 'password' as 'password' | 'key',
   });
+  const [privateKey, setPrivateKey] = useState('');
+  const [keyFileName, setKeyFileName] = useState('');
+  const [passphrase, setPassphrase] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [trusting, setTrusting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -54,6 +59,12 @@ export function ConnectionPage() {
   const [editHost, setEditHost] = useState('');
   const [editPort, setEditPort] = useState('22');
   const [editError, setEditError] = useState<string | null>(null);
+  const [reimportOpen, setReimportOpen] = useState(false);
+  const [reimportKey, setReimportKey] = useState('');
+  const [reimportKeyName, setReimportKeyName] = useState('');
+  const [reimportPassphrase, setReimportPassphrase] = useState('');
+  const [reimporting, setReimporting] = useState(false);
+  const [reimportError, setReimportError] = useState<string | null>(null);
 
   const host = snap?.host ?? null;
   const link = snap?.link;
@@ -70,7 +81,12 @@ export function ConnectionPage() {
     }
     if (connectionType === 'ssh' && !form.host.trim()) return setError('请填写电脑 B 的地址');
     if (!form.username.trim()) return setError('请填写 SSH 用户名');
-    if (!form.password) return setError('请填写一次性密码，用于安装公钥');
+    if (form.authMode === 'password' && !form.password) {
+      return setError('请填写一次性密码，用于安装公钥');
+    }
+    if (form.authMode === 'key' && !privateKey.trim()) {
+      return setError('请选择或粘贴私钥内容');
+    }
     if (connectionType === 'ssh' && (!Number.isInteger(port) || port < 1 || port > 65535)) {
       return setError('SSH 端口不合法');
     }
@@ -83,15 +99,86 @@ export function ConnectionPage() {
         host: connectionType === 'azure-bastion' ? '127.0.0.1' : form.host.trim(),
         port: connectionType === 'azure-bastion' ? 50022 : port,
         username: form.username.trim(),
-        password: form.password,
+        password: form.authMode === 'password' ? form.password : '',
+        authMode: form.authMode,
+        privateKey: form.authMode === 'key' ? privateKey : undefined,
+        passphrase: form.authMode === 'key' ? passphrase || undefined : undefined,
       });
-      setForm({ name: '', connectionType, host: '', port: '22', username: '', password: '' });
+      setForm({
+        name: '',
+        connectionType,
+        host: '',
+        port: '22',
+        username: '',
+        password: '',
+        authMode: form.authMode,
+      });
+      setPrivateKey('');
+      setKeyFileName('');
+      setPassphrase('');
       toast('主机已配置，密钥登录生效', 'ok');
       await refresh();
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const selectKeyFile = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setPrivateKey(String(reader.result ?? ''));
+      setKeyFileName(file.name);
+    };
+    reader.onerror = () => setError('读取私钥文件失败');
+    reader.readAsText(file);
+    event.target.value = '';
+  };
+
+  const openReimport = () => {
+    setReimportKey('');
+    setReimportKeyName('');
+    setReimportPassphrase('');
+    setReimportError(null);
+    setReimportOpen(true);
+  };
+
+  const selectReimportFile = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setReimportKey(String(reader.result ?? ''));
+      setReimportKeyName(file.name);
+    };
+    reader.onerror = () => setReimportError('读取私钥文件失败');
+    reader.readAsText(file);
+    event.target.value = '';
+  };
+
+  const reimport = async () => {
+    if (!host) return;
+    if (!reimportKey.trim()) {
+      setReimportError('请选择私钥文件');
+      return;
+    }
+    setReimporting(true);
+    setReimportError(null);
+    try {
+      await api.reimportHostKey(host.id, {
+        privateKey: reimportKey,
+        passphrase: reimportPassphrase || undefined,
+      });
+      toast('私钥已替换并验证通过', 'ok');
+      setReimportOpen(false);
+      await refresh();
+    } catch (err) {
+      setReimportError((err as Error).message);
+    } finally {
+      setReimporting(false);
     }
   };
 
@@ -138,6 +225,20 @@ export function ConnectionPage() {
       toast((err as Error).message, 'error');
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const trustFingerprint = async () => {
+    if (!host) return;
+    setTrusting(true);
+    try {
+      await api.trustHostFingerprint(host.id);
+      toast('已信任新指纹，正在重新连接', 'ok');
+      await refresh();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    } finally {
+      setTrusting(false);
     }
   };
 
@@ -271,7 +372,7 @@ export function ConnectionPage() {
             <div className="card-head">
               <div>
                 <h3>首次配置</h3>
-                <p>密码仅用于当次安装公钥，不会保存</p>
+                <p>密码不会保存；也可以直接使用已有私钥</p>
               </div>
               <IconKey size={16} className="muted" />
             </div>
@@ -291,6 +392,24 @@ export function ConnectionPage() {
                     onClick={() => setForm({ ...form, connectionType: 'azure-bastion' })}
                   >
                     Azure Bastion
+                  </button>
+                </div>
+              </Field>
+              <Field label="认证方式" hint="已有私钥时不需要密码；首次使用推荐密码安装新密钥">
+                <div className="segmented">
+                  <button
+                    type="button"
+                    className={form.authMode === 'password' ? 'is-active' : ''}
+                    onClick={() => setForm({ ...form, authMode: 'password' })}
+                  >
+                    密码安装公钥
+                  </button>
+                  <button
+                    type="button"
+                    className={form.authMode === 'key' ? 'is-active' : ''}
+                    onClick={() => setForm({ ...form, authMode: 'key' })}
+                  >
+                    使用已有私钥
                   </button>
                 </div>
               </Field>
@@ -337,26 +456,72 @@ export function ConnectionPage() {
                   </Field>
                 </div>
               )}
-              <div className="form__row">
-                <Field label="用户名" hint="B 的 Windows 登录账号">
-                  <input
-                    className="input"
-                    value={form.username}
-                    onChange={(event) => setForm({ ...form, username: event.target.value })}
-                    placeholder="azureuser"
-                    spellCheck={false}
-                  />
-                </Field>
-                <Field label="一次性密码" hint="仅用于本次写入公钥，不会保存">
-                  <input
-                    className="input"
-                    type="password"
-                    value={form.password}
-                    onChange={(event) => setForm({ ...form, password: event.target.value })}
-                    placeholder="••••••••"
-                  />
-                </Field>
-              </div>
+              {form.authMode === 'password' ? (
+                <div className="form__row">
+                  <Field label="用户名" hint="B 的 Windows 登录账号">
+                    <input
+                      className="input"
+                      value={form.username}
+                      onChange={(event) => setForm({ ...form, username: event.target.value })}
+                      placeholder="azureuser"
+                      spellCheck={false}
+                    />
+                  </Field>
+                  <Field label="一次性密码" hint="仅用于本次写入公钥，不会保存">
+                    <input
+                      className="input"
+                      type="password"
+                      value={form.password}
+                      onChange={(event) => setForm({ ...form, password: event.target.value })}
+                      placeholder="••••••••"
+                    />
+                  </Field>
+                </div>
+              ) : (
+                <>
+                  <Field label="用户名" hint="B 的 Windows 登录账号">
+                    <input
+                      className="input"
+                      value={form.username}
+                      onChange={(event) => setForm({ ...form, username: event.target.value })}
+                      placeholder="azureuser"
+                      spellCheck={false}
+                    />
+                  </Field>
+                  <Field label="私钥文件" hint="支持 OpenSSH / PEM；只保存在本机配置目录">
+                    <div className="inline-field">
+                      <div
+                        className="input input--mono"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {keyFileName || '未选择文件'}
+                      </div>
+                      <label className="btn btn--secondary btn--md">
+                        {keyFileName ? '重新选择' : '选择文件'}
+                        <input type="file" style={{ display: 'none' }} onChange={selectKeyFile} />
+                      </label>
+                    </div>
+                  </Field>
+                  <Field
+                    label="私钥口令"
+                    hint="有口令时填写一次，使用 Windows DPAPI 加密保存；无口令留空"
+                  >
+                    <input
+                      className="input"
+                      type="password"
+                      value={passphrase}
+                      onChange={(event) => setPassphrase(event.target.value)}
+                      placeholder="无口令可留空"
+                    />
+                  </Field>
+                </>
+              )}
               {error ? <p className="form__error">{error}</p> : null}
               <div className="form__actions">
                 <Button variant="primary" loading={saving} onClick={() => void submit()}>
@@ -368,27 +533,44 @@ export function ConnectionPage() {
 
           <Card className="panel panel--soft">
             <h3 className="panel__title">程序会做什么</h3>
-            <ul className="check-list">
-              <li>
-                <IconCheck size={15} /> 使用密码登录一次，验证账号可用
-              </li>
-              <li>
-                <IconCheck size={15} /> 在本机生成 RSA-3072 密钥对，只保留私钥
-              </li>
-              <li>
-                <IconCheck size={15} /> <span>以无 BOM 方式写入 B 的用户公钥文件；管理员账号同时写入 <code>administrators_authorized_keys</code></span>
-              </li>
-              <li>
-                <IconCheck size={15} /> 立即用密钥复测；失败会明确提示原因
-              </li>
-              <li>
-                <IconCheck size={15} /> 不修改 VM 配置、不注册服务、不开新监听端口
-              </li>
-            </ul>
+            {form.authMode === 'password' ? (
+              <ul className="check-list">
+                <li>
+                  <IconCheck size={15} /> 使用密码登录一次，验证账号可用
+                </li>
+                <li>
+                  <IconCheck size={15} /> 在本机生成 RSA-3072 密钥对，只保留私钥
+                </li>
+                <li>
+                  <IconCheck size={15} /> <span>以无 BOM 方式写入 B 的用户公钥文件；管理员账号同时写入 <code>administrators_authorized_keys</code></span>
+                </li>
+                <li>
+                  <IconCheck size={15} /> 立即用密钥复测；失败会明确提示原因
+                </li>
+                <li>
+                  <IconCheck size={15} /> 不修改 VM 配置、不注册服务、不开新监听端口
+                </li>
+              </ul>
+            ) : (
+              <ul className="check-list">
+                <li>
+                  <IconCheck size={15} /> 使用你选择的私钥连接一次，验证登录权限
+                </li>
+                <li>
+                  <IconCheck size={15} /> 记录主机指纹，之后的连接会校验变化
+                </li>
+                <li>
+                  <IconCheck size={15} /> 私钥复制到本机配置目录；有口令时用 DPAPI 加密保存
+                </li>
+                <li>
+                  <IconCheck size={15} /> 不修改 B 的 authorized_keys，不注册服务
+                </li>
+              </ul>
+            )}
             <div className="callout">
               <IconLock size={15} />
               <p>
-                若 B 的 OpenSSH 未启用密码登录，可先在 B 上放好公钥再改用「已有密钥」方式（当前版本需通过配置目录导入）。
+                若 B 的 OpenSSH 未启用密码登录，可直接选择「使用已有私钥」；有口令时填写一次即可。
               </p>
             </div>
           </Card>
@@ -412,6 +594,9 @@ export function ConnectionPage() {
                 </div>
                 <StatusPill state={link?.state ?? 'idle'} detail={link?.lastError} />
                 <div className="host-card__actions">
+                  <IconButton label="重新导入私钥" onClick={openReimport}>
+                    <IconKey size={15} />
+                  </IconButton>
                   <IconButton label="主机设置" onClick={openHostSettings}>
                     <IconEdit size={15} />
                   </IconButton>
@@ -455,7 +640,33 @@ export function ConnectionPage() {
                 </div>
               ) : null}
 
-              {link?.lastError ? (
+              {link?.hostKeyMismatch ? (
+                <div className="callout callout--danger">
+                  <IconShield size={15} />
+                  <div>
+                    <strong>B 的主机指纹已变更，连接已阻止</strong>
+                    <p>
+                      如果你刚刚重装或重建了 B，确认后将继续连接；否则请先检查网络和主机是否被替换。
+                    </p>
+                    <p className="mono small" style={{ wordBreak: 'break-all' }}>
+                      旧指纹：{link.hostKeyMismatch.expected}
+                    </p>
+                    <p className="mono small" style={{ wordBreak: 'break-all' }}>
+                      新指纹：{link.hostKeyMismatch.actual}
+                    </p>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      loading={trusting}
+                      onClick={() => void trustFingerprint()}
+                    >
+                      信任新指纹并连接
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+
+              {link?.lastError && !link.hostKeyMismatch ? (
                 <div className="callout callout--warn">
                   <IconBolt size={15} />
                   <p>{link.lastError}</p>
@@ -495,7 +706,7 @@ export function ConnectionPage() {
             <div className="card-head">
               <div>
                 <h3>B 侧防火墙规则</h3>
-                <p>每条映射对应一组入站/出站规则，删除映射时自动清理</p>
+                <p>目标为 B 本机的映射会创建一组入站/出站规则；访问 B 可达的远程地址时不创建规则</p>
               </div>
               <div className="card-head__actions">
                 <Badge tone={snap?.firewall.lastError ? 'warn' : 'ok'} dot>
@@ -529,43 +740,110 @@ export function ConnectionPage() {
                 const eligibleForFirewall = ['localhost', '127.0.0.1', '::1'].includes(
                   mapping.targetHost.trim().toLowerCase(),
                 );
-                const syncLabel = !eligibleForFirewall
-                  ? '目标非 B 本机 · 不同步'
-                  : mapping.syncFirewall
-                    ? '自动同步'
-                    : '已关闭同步';
                 return (
                   <div key={mapping.id} className="rule-row">
-                    <span className={`dot ${rule?.inboundEnabled && rule?.outboundEnabled ? 'dot--ok' : 'dot--idle'}`} />
+                    <span
+                      className={`dot ${
+                        !eligibleForFirewall
+                          ? 'dot--idle'
+                          : rule?.inboundEnabled && rule?.outboundEnabled
+                            ? 'dot--ok'
+                            : 'dot--idle'
+                      }`}
+                    />
                     <div className="rule-row__name">
                       <strong>{mapping.name}</strong>
                       <span className="mono muted">{mapping.targetPort}/TCP</span>
                     </div>
                     <div className="rule-row__tags">
-                      <Badge tone={rule?.inboundEnabled ? 'ok' : rule?.inbound ? 'warn' : 'neutral'}>
-                        入站 {rule?.inbound ? (rule.inboundEnabled ? '已放行' : '已禁用') : '未创建'}
-                      </Badge>
-                      <Badge tone={rule?.outboundEnabled ? 'ok' : rule?.outbound ? 'warn' : 'neutral'}>
-                        出站 {rule?.outbound ? (rule.outboundEnabled ? '已放行' : '已禁用') : '未创建'}
-                      </Badge>
-                      <Badge tone={mapping.syncFirewall && eligibleForFirewall ? 'accent' : 'neutral'}>
-                        {syncLabel}
-                      </Badge>
+                      {eligibleForFirewall ? (
+                        <>
+                          <Badge tone={rule?.inboundEnabled ? 'ok' : rule?.inbound ? 'warn' : 'neutral'}>
+                            入站 {rule?.inbound ? (rule.inboundEnabled ? '已放行' : '已禁用') : '未创建'}
+                          </Badge>
+                          <Badge tone={rule?.outboundEnabled ? 'ok' : rule?.outbound ? 'warn' : 'neutral'}>
+                            出站 {rule?.outbound ? (rule.outboundEnabled ? '已放行' : '已禁用') : '未创建'}
+                          </Badge>
+                          <Badge tone={mapping.syncFirewall ? 'accent' : 'neutral'}>
+                            {mapping.syncFirewall ? '自动同步' : '已关闭同步'}
+                          </Badge>
+                        </>
+                      ) : (
+                        <Badge tone="neutral">无需规则 · 目标不是 B 本机</Badge>
+                      )}
                     </div>
                   </div>
                 );
               })}
               {(snap?.mappings ?? []).length === 0 ? (
-                <p className="muted small">尚无映射。创建映射时会自动在此登记规则。</p>
+                <p className="muted small">尚无映射。目标为 B 本机的映射创建时会自动在此登记规则。</p>
               ) : null}
             </div>
-
-            {snap?.firewall.lastError && !firewallDenied ? (
-              <p className="inline-error">最近错误：{snap.firewall.lastError}</p>
-            ) : null}
           </Card>
         </>
       )}
+
+      <Drawer
+        open={reimportOpen}
+        title="重新导入私钥"
+        subtitle="用新的私钥替换当前主机的私钥；验证失败时原私钥保持不变"
+        onClose={() => setReimportOpen(false)}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setReimportOpen(false)}>
+              取消
+            </Button>
+            <Button variant="primary" loading={reimporting} onClick={() => void reimport()}>
+              验证并替换
+            </Button>
+          </>
+        }
+      >
+        <div className="form">
+          <Field label="私钥文件" hint="支持 OpenSSH / PEM；只保存在本机配置目录">
+            <div className="inline-field">
+              <div
+                className="input input--mono"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {reimportKeyName || '未选择文件'}
+              </div>
+              <label className="btn btn--secondary btn--md">
+                {reimportKeyName ? '重新选择' : '选择文件'}
+                <input type="file" style={{ display: 'none' }} onChange={selectReimportFile} />
+              </label>
+            </div>
+          </Field>
+          <Field
+            label="私钥口令"
+            hint="有口令时填写；使用 Windows DPAPI 加密保存，无口令留空"
+          >
+            <input
+              className="input"
+              type="password"
+              value={reimportPassphrase}
+              onChange={(event) => setReimportPassphrase(event.target.value)}
+              placeholder="无口令可留空"
+            />
+          </Field>
+          {host ? (
+            <p className="muted small">
+              当前私钥：<code className="mono">{host.keyPath}</code>
+            </p>
+          ) : null}
+          <div className="callout">
+            <IconLock size={15} />
+            <p>新私钥对应的公钥必须已经存在于 B 的 authorized_keys 中；验证通过后才会替换本地私钥。</p>
+          </div>
+          {reimportError ? <p className="form__error">{reimportError}</p> : null}
+        </div>
+      </Drawer>
 
       <Drawer
         open={renameOpen}

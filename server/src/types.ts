@@ -20,9 +20,14 @@ export interface HostConfig {
   keyPath: string;
   keyComment: string;
   hostKeyFingerprint: string | null;
+  /** DPAPI 加密的私钥口令；只允许留在服务端。 */
+  keyPassphraseCipher?: string | null;
   createdAt: string;
   updatedAt: string;
 }
+
+/** 可安全下发给前端的主机配置（不含私钥口令密文）。 */
+export type HostPublicConfig = Omit<HostConfig, 'keyPassphraseCipher'>;
 
 /**
  * 全局唯一的 Azure Bastion 配置。`rdpPasswordCipher` 是 DPAPI 密文的
@@ -35,6 +40,8 @@ export interface BastionProfile {
   rdpUsername: string;
   rdpPasswordCipher: string | null;
   autoStartTunnel: boolean;
+  /** 打开远程桌面时是否使用本机全部显示器（.rdp 的 use multimon）。 */
+  rdpUseAllMonitors: boolean;
   updatedAt: string;
 }
 
@@ -46,6 +53,7 @@ export interface BastionPublicProfile {
   rdpUsername: string;
   hasRdpPassword: boolean;
   autoStartTunnel: boolean;
+  rdpUseAllMonitors: boolean;
   updatedAt: string;
 }
 
@@ -210,8 +218,10 @@ export interface AppSnapshot {
     lastError: string | null;
     reconnectAttempt: number;
     fingerprint: string | null;
+    /** 非空表示主机指纹与本地记录不一致，连接已被阻止。 */
+    hostKeyMismatch: { expected: string; actual: string } | null;
   };
-  host: HostConfig | null;
+  host: HostPublicConfig | null;
   bastion: BastionSnapshot;
   mappings: Array<MappingConfig & { runtime: MappingRuntime }>;
   mappingGroupOrder: string[];

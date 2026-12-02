@@ -9,6 +9,7 @@ import type {
   BastionPublicProfile,
   ConnectionType,
   HostConfig,
+  HostPublicConfig,
   MappingConfig,
   ProxySettings,
 } from './types.js';
@@ -20,6 +21,7 @@ import { isPortFree, isValidHostname, isValidPort } from './util/net.js';
 import { SshLink } from './ssh/link.js';
 import { connectClient, execOnClient, powershell } from './ssh/client.js';
 import { provisionHost, verifyKeyLogin } from './ssh/provision.js';
+import { loadHostCredentials } from './ssh/keys.js';
 import {
   FirewallManager,
   buildRuleRemovalScript,
@@ -39,6 +41,7 @@ import { BASTION_LOCAL_PORT } from './bastion/command.js';
 import { encryptPassword } from './bastion/dpapi.js';
 import { cleanRdpDir } from './bastion/rdp.js';
 import { validateBastionInput } from './bastion/validate.js';
+import { buildDiagnosticsReport } from './util/diagnostics.js';
 import { APP_VERSION } from './version.js';
 
 export interface SetupHostInput {
@@ -48,6 +51,10 @@ export interface SetupHostInput {
   port: number;
   username: string;
   password: string;
+  /** password：用一次性密码安装新公钥；key：使用已有私钥。 */
+  authMode?: 'password' | 'key';
+  privateKey?: string;
+  passphrase?: string;
 }
 
 export interface BastionInput {
@@ -58,6 +65,7 @@ export interface BastionInput {
   rdpPassword?: string;
   clearRdpPassword?: boolean;
   autoStartTunnel?: boolean;
+  rdpUseAllMonitors?: boolean;
 }
 
 export interface HostConnectionInput {
@@ -211,7 +219,7 @@ export class App extends EventEmitter {
       dataDir: appDataDir(),
       settings: config.settings,
       link: { ...this.link.info(), hostLabel: host?.name ?? null },
-      host,
+      host: host ? publicHost(host) : null,
       bastion: this.bastion.snapshot(),
       mappings,
       mappingGroupOrder: config.mappingGroupOrder,
@@ -248,21 +256,39 @@ export class App extends EventEmitter {
     return body;
   }
 
+  /** Sanitized JSON report for troubleshooting; safe to share. */
+  diagnosticsArtifact(): { filename: string; body: string } {
+    const snapshot = this.snapshot();
+    snapshot.logs = this.logger.list();
+    snapshot.proxyLogs = this.proxy.logs;
+    return buildDiagnosticsReport({
+      snapshot,
+      dataDir: appDataDir(),
+      bastion: this.store.get().bastion,
+    });
+  }
+
   getConfig(): AppConfig {
     return this.store.get();
   }
 
   // ---------------------------------------------------------------- hosts
 
-  async setupHost(input: SetupHostInput): Promise<HostConfig> {
+  async setupHost(input: SetupHostInput): Promise<HostPublicConfig> {
     const connectionType: ConnectionType =
       input.connectionType === 'azure-bastion' ? 'azure-bastion' : 'ssh';
+    const authMode = input.authMode === 'key' ? 'key' : 'password';
     const username = String(input.username ?? '').trim();
     let host = String(input.host ?? '').trim();
     let port = clampPort(input.port, 22);
 
     if (!username) throw new AppError('请填写 SSH 用户名');
-    if (!input.password) throw new AppError('请填写 SSH 密码');
+    if (authMode === 'password' && !input.password) throw new AppError('请填写 SSH 密码');
+    if (authMode === 'key') {
+      if (!String(input.privateKey ?? '').trim()) throw new AppError('请选择或粘贴私钥内容');
+      if (String(input.privateKey).length > 128 * 1024) throw new AppError('私钥内容过大');
+      if ((input.passphrase?.length ?? 0) > 256) throw new AppError('私钥口令过长（最多 256 个字符）');
+    }
 
     if (connectionType === 'azure-bastion') {
       const profile = this.store.get().bastion;
@@ -287,38 +313,78 @@ export class App extends EventEmitter {
     }
 
     const id = newId('host');
-    const comment = `tunneldesk@${id}`;
-    this.logger.info('host', `开始为 ${username}@${host}:${port} 配置密钥登录`);
+    const comment = authMode === 'key' ? `imported@${id}` : `tunneldesk@${id}`;
+    const now = new Date().toISOString();
+    let record: HostConfig;
 
-    let provisioned;
-    try {
-      provisioned = await provisionHost({
+    if (authMode === 'key') {
+      this.logger.info('host', `开始使用已有私钥配置 ${username}@${host}:${port}`);
+      const keyPath = path.join(keysDir(), `${id}_key`);
+      let cipher: string | null = null;
+      let fingerprint: string | null = null;
+      try {
+        fs.mkdirSync(keysDir(), { recursive: true });
+        fs.writeFileSync(keyPath, String(input.privateKey ?? ''), { encoding: 'utf8', mode: 0o600 });
+        if (input.passphrase) cipher = await encryptPassword(input.passphrase);
+        const session = await connectClient({
+          host,
+          port,
+          username,
+          privateKeyPem: String(input.privateKey ?? ''),
+          passphrase: input.passphrase,
+          readyTimeoutMs: 15000,
+        });
+        fingerprint = session.hostKeyFingerprint;
+        session.client.end();
+      } catch (error) {
+        fs.rmSync(keyPath, { force: true });
+        throw new AppError(`私钥登录失败：${summarizeError(error, 500)}`, 502);
+      }
+      record = {
         id,
-        name: input.name ?? host,
+        name: (input.name ?? host).trim() || host,
+        connectionType,
         host,
         port,
         username,
-        password: input.password,
-        keysDir: keysDir(),
-      });
-    } catch (error) {
-      throw new AppError(`SSH 配置失败：${summarizeError(error, 500)}`, 502);
+        keyPath,
+        keyComment: comment,
+        hostKeyFingerprint: fingerprint,
+        keyPassphraseCipher: cipher,
+        createdAt: now,
+        updatedAt: now,
+      };
+    } else {
+      this.logger.info('host', `开始为 ${username}@${host}:${port} 配置密钥登录`);
+      let provisioned;
+      try {
+        provisioned = await provisionHost({
+          id,
+          name: input.name ?? host,
+          host,
+          port,
+          username,
+          password: input.password,
+          keysDir: keysDir(),
+        });
+      } catch (error) {
+        throw new AppError(`SSH 配置失败：${summarizeError(error, 500)}`, 502);
+      }
+      record = {
+        id,
+        name: (input.name ?? host).trim() || host,
+        connectionType,
+        host,
+        port,
+        username,
+        keyPath: provisioned.keyPath,
+        keyComment: comment,
+        hostKeyFingerprint: provisioned.hostKeyFingerprint,
+        keyPassphraseCipher: null,
+        createdAt: now,
+        updatedAt: now,
+      };
     }
-
-    const now = new Date().toISOString();
-    const record: HostConfig = {
-      id,
-      name: (input.name ?? host).trim() || host,
-      connectionType,
-      host,
-      port,
-      username,
-      keyPath: provisioned.keyPath,
-      keyComment: comment,
-      hostKeyFingerprint: provisioned.hostKeyFingerprint,
-      createdAt: now,
-      updatedAt: now,
-    };
 
     await this.store.update((draft) => {
       draft.hosts.push(record);
@@ -331,7 +397,7 @@ export class App extends EventEmitter {
     await this.link.connect(record).catch((error: Error) => {
       this.logger.warn('host', `首次连接失败：${summarizeError(error)}`);
     });
-    return record;
+    return publicHost(record);
   }
 
   async activateHost(id: string): Promise<void> {
@@ -477,17 +543,22 @@ export class App extends EventEmitter {
     }
 
     let privateKey: string;
+    let passphrase: string | undefined;
     try {
-      privateKey = await fs.promises.readFile(host.keyPath, 'utf8');
-    } catch {
-      throw new Error('找不到该主机的私钥文件');
+      const credentials = await loadHostCredentials(host);
+      privateKey = credentials.privateKey.toString('utf8');
+      passphrase = credentials.passphrase;
+    } catch (error) {
+      throw new Error(`无法读取该主机的私钥：${summarizeError(error)}`);
     }
     const { client } = await connectClient({
       host: host.host,
       port: host.port,
       username: host.username,
       privateKeyPem: privateKey,
+      passphrase,
       readyTimeoutMs: 8000,
+      expectedFingerprint: host.hostKeyFingerprint,
     });
     try {
       await execOnClient(client, powershell(script), 10000);
@@ -509,6 +580,36 @@ export class App extends EventEmitter {
     await this.link.connect(host);
   }
 
+  /**
+   * Trusts the host key observed during the failed handshake and reconnects.
+   * The new fingerprint always comes from the live link, never from the client,
+   * so a stale or forged request cannot whitelist an arbitrary key.
+   */
+  async trustHostFingerprint(id: string): Promise<{ fingerprint: string }> {
+    const host = this.store.getHost(id);
+    if (!host) throw new AppError('主机不存在', 404);
+    if (this.store.get().activeHostId !== id) throw new AppError('只能确认当前活动主机的指纹', 409);
+    const mismatch = this.link.info().hostKeyMismatch;
+    if (!mismatch) throw new AppError('没有待确认的主机指纹', 409);
+
+    await this.store.update((draft) => {
+      const record = draft.hosts.find((item) => item.id === id);
+      if (!record) throw new AppError('主机不存在', 404);
+      record.hostKeyFingerprint = mismatch.actual;
+      record.updatedAt = new Date().toISOString();
+    });
+    this.logger.info('ssh', `已确认主机 ${host.name} 的新指纹 ${mismatch.actual}`);
+    this.emit('change');
+
+    const updated = this.store.getHost(id);
+    if (updated) {
+      await this.link.connect(updated).catch((error: Error) => {
+        this.logger.warn('ssh', `确认指纹后连接失败：${summarizeError(error)}`);
+      });
+    }
+    return { fingerprint: mismatch.actual };
+  }
+
   async disconnect(): Promise<void> {
     this.link.disconnect();
   }
@@ -516,12 +617,91 @@ export class App extends EventEmitter {
   async testHost(id: string): Promise<{ ok: boolean; message: string }> {
     const host = this.store.getHost(id);
     if (!host) throw new AppError('主机不存在', 404);
+    if (this.store.get().activeHostId === id && this.link.info().hostKeyMismatch) {
+      return { ok: false, message: '主机指纹已变更，请先在连接卡片确认新指纹' };
+    }
     await this.prepareBastion(host);
     const ok = await verifyKeyLogin(host);
     return {
       ok,
       message: ok ? '密钥登录正常，SSH 通道可用' : '密钥登录失败，请检查 B 的 OpenSSH 配置或重新配置密钥',
     };
+  }
+
+  /**
+   * Replaces the private key of an existing host. The new key is verified
+   * before the old one is touched, so a wrong key or passphrase leaves the
+   * current working configuration intact.
+   */
+  async reimportHostKey(
+    id: string,
+    input: { privateKey: string; passphrase?: string },
+  ): Promise<{ ok: true }> {
+    const host = this.store.getHost(id);
+    if (!host) throw new AppError('主机不存在', 404);
+    const privateKey = String(input.privateKey ?? '');
+    if (!privateKey.trim()) throw new AppError('请选择或粘贴私钥内容');
+    if (privateKey.length > 128 * 1024) throw new AppError('私钥内容过大');
+    if ((input.passphrase?.length ?? 0) > 256) throw new AppError('私钥口令过长（最多 256 个字符）');
+
+    await this.prepareBastion(host);
+
+    let fingerprint: string | null = null;
+    try {
+      const session = await connectClient({
+        host: host.host,
+        port: host.port,
+        username: host.username,
+        privateKeyPem: privateKey,
+        passphrase: input.passphrase,
+        readyTimeoutMs: 15000,
+        expectedFingerprint: host.hostKeyFingerprint,
+      });
+      fingerprint = session.hostKeyFingerprint;
+      session.client.end();
+    } catch (error) {
+      throw new AppError(`新私钥验证失败：${summarizeError(error, 500)}`, 502);
+    }
+
+    let cipher: string | null = null;
+    if (input.passphrase) {
+      try {
+        cipher = await encryptPassword(input.passphrase);
+      } catch (error) {
+        throw new AppError(`口令加密失败：${summarizeError(error, 500)}`, 500);
+      }
+    }
+
+    const tempPath = `${host.keyPath}.new`;
+    try {
+      fs.mkdirSync(path.dirname(host.keyPath), { recursive: true });
+      fs.writeFileSync(tempPath, privateKey, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tempPath, host.keyPath);
+    } catch (error) {
+      fs.rmSync(tempPath, { force: true });
+      throw new AppError(`写入新私钥失败：${summarizeError(error, 500)}`, 500);
+    }
+
+    await this.store.update((draft) => {
+      const record = draft.hosts.find((item) => item.id === id);
+      if (!record) return;
+      record.keyComment = `imported@${id}`;
+      record.keyPassphraseCipher = cipher;
+      if (!record.hostKeyFingerprint && fingerprint) record.hostKeyFingerprint = fingerprint;
+      record.updatedAt = new Date().toISOString();
+    });
+    this.logger.info('host', `已重新导入主机 ${host.name} 的私钥`);
+    this.emit('change');
+
+    const updated = this.store.getHost(id);
+    if (updated && this.store.get().activeHostId === id) {
+      this.link.disconnect();
+      this.link.setAutoReconnect(this.store.get().settings.reconnect);
+      await this.link.connect(updated).catch((error: Error) => {
+        this.logger.warn('host', `重新导入私钥后连接失败：${summarizeError(error)}`);
+      });
+    }
+    return { ok: true };
   }
 
   // -------------------------------------------------------------- bastion
@@ -565,6 +745,7 @@ export class App extends EventEmitter {
       ...validated,
       rdpPasswordCipher: cipher,
       autoStartTunnel: input.autoStartTunnel ?? existing?.autoStartTunnel ?? true,
+      rdpUseAllMonitors: input.rdpUseAllMonitors ?? existing?.rdpUseAllMonitors ?? false,
       updatedAt: new Date().toISOString(),
     };
 
@@ -856,6 +1037,34 @@ export class App extends EventEmitter {
     throw new AppError('找不到可用本地端口', 500);
   }
 
+  /**
+   * Opens a short-lived SSH channel to the mapping target and closes it.
+   * A successful open means B managed to establish the TCP connection, so this
+   * checks the real path without sending any application data.
+   */
+  async testMapping(id: string): Promise<{ ok: boolean; ms: number; message: string }> {
+    const mapping = this.store.get().mappings.find((item) => item.id === id);
+    if (!mapping) throw new AppError('映射不存在', 404);
+    if (!this.link.isOnline()) throw new AppError('隧道未连接', 409);
+
+    const started = Date.now();
+    try {
+      const channel = await this.link.openStream(mapping.targetHost, mapping.targetPort, 5000);
+      channel.destroy();
+      return {
+        ok: true,
+        ms: Date.now() - started,
+        message: `B 侧 ${mapping.targetHost}:${mapping.targetPort} 可达`,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        ms: Date.now() - started,
+        message: summarizeError(error),
+      };
+    }
+  }
+
   // --------------------------------------------------------------- proxy
 
   async updateProxy(input: Partial<ProxySettings>): Promise<ProxySettings> {
@@ -949,6 +1158,7 @@ export class App extends EventEmitter {
 
   private async handleOnline(): Promise<void> {
     this.logger.info('app', '隧道在线，正在恢复业务');
+    await this.persistFirstFingerprint();
     await this.forward.sync(this.store.get().mappings);
     try {
       const result = await this.syncFirewall();
@@ -959,6 +1169,21 @@ export class App extends EventEmitter {
       this.logger.warn('firewall', `规则同步失败：${summarizeError(error)}`);
     }
     this.emit('change');
+  }
+
+  /** TOFU for hosts created before fingerprints were recorded. */
+  private async persistFirstFingerprint(): Promise<void> {
+    const host = this.store.getActiveHost();
+    const observed = this.link.info().fingerprint;
+    if (!host || host.hostKeyFingerprint || !observed) return;
+    await this.store.update((draft) => {
+      const record = draft.hosts.find((item) => item.id === host.id);
+      if (record && !record.hostKeyFingerprint) {
+        record.hostKeyFingerprint = observed;
+        record.updatedAt = new Date().toISOString();
+      }
+    });
+    this.logger.info('ssh', `已记录主机 ${host.name} 的指纹`);
   }
 
   private tick(): void {
@@ -1009,6 +1234,13 @@ export function describeMappingChanges(before: MappingConfig, after: MappingConf
     changes.push(`分组「${before.group || '未分组'}」→「${after.group || '未分组'}」`);
   }
   return changes;
+}
+
+/** Strips the DPAPI key passphrase before a host config leaves the server. */
+export function publicHost(host: HostConfig): HostPublicConfig {
+  const { keyPassphraseCipher, ...rest } = host;
+  void keyPassphraseCipher;
+  return rest;
 }
 
 export function describeProxyChanges(before: ProxySettings, after: ProxySettings): string[] {

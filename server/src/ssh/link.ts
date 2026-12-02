@@ -1,12 +1,17 @@
-import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { Client, type ClientChannel } from 'ssh2';
 import type { HostConfig, LinkState } from '../types.js';
 import { Logger } from '../util/logger.js';
 import { summarizeError } from '../util/text.js';
-import { connectClient, execOnClient, type ExecResult } from './client.js';
+import { connectClient, execOnClient, HostKeyMismatchError, type ExecResult } from './client.js';
+import { loadHostCredentials } from './keys.js';
 
 const BACKOFF_MS = [1000, 2000, 4000, 8000, 15000, 30000];
+
+export interface HostKeyMismatchInfo {
+  expected: string;
+  actual: string;
+}
 
 export interface LinkInfo {
   state: LinkState;
@@ -16,6 +21,8 @@ export interface LinkInfo {
   lastError: string | null;
   reconnectAttempt: number;
   fingerprint: string | null;
+  /** 非空表示握手时发现主机指纹与本地记录不一致，连接已被阻止。 */
+  hostKeyMismatch: HostKeyMismatchInfo | null;
 }
 
 /**
@@ -33,6 +40,7 @@ export class SshLink extends EventEmitter {
   private autoReconnect = true;
   private timer: NodeJS.Timeout | null = null;
   private fingerprint: string | null = null;
+  private hostKeyMismatch: HostKeyMismatchInfo | null = null;
   private generation = 0;
 
   constructor(private readonly logger: Logger) {
@@ -48,6 +56,7 @@ export class SshLink extends EventEmitter {
       lastError: this.lastError,
       reconnectAttempt: this.attempt,
       fingerprint: this.fingerprint,
+      hostKeyMismatch: this.hostKeyMismatch,
     };
   }
 
@@ -64,6 +73,7 @@ export class SshLink extends EventEmitter {
     this.host = host;
     this.manualStop = false;
     this.attempt = 0;
+    this.hostKeyMismatch = null;
     const generation = ++this.generation;
     const existing = this.client;
     this.client = null;
@@ -81,6 +91,7 @@ export class SshLink extends EventEmitter {
     this.generation += 1;
     this.manualStop = true;
     this.clearTimer();
+    this.hostKeyMismatch = null;
     const client = this.client;
     this.client = null;
     this.since = null;
@@ -134,10 +145,13 @@ export class SshLink extends EventEmitter {
     if (this.attempt === 0) this.lastError = null;
 
     let privateKey: Buffer;
+    let passphrase: string | undefined;
     try {
-      privateKey = fs.readFileSync(host.keyPath);
-    } catch {
-      this.lastError = '找不到私钥文件，请重新配置主机';
+      const credentials = await loadHostCredentials(host);
+      privateKey = credentials.privateKey;
+      passphrase = credentials.passphrase;
+    } catch (error) {
+      this.lastError = `无法读取私钥：${summarizeError(error)}`;
       this.setState('error');
       throw new Error(this.lastError);
     }
@@ -149,6 +163,8 @@ export class SshLink extends EventEmitter {
         port: host.port,
         username: host.username,
         privateKeyPem: privateKey.toString('utf8'),
+        passphrase,
+        expectedFingerprint: host.hostKeyFingerprint,
       });
       // 连接期间用户可能已断开或切换到别的主机；丢弃过期连接，避免双连接与泄漏。
       if (generation !== this.generation || this.manualStop) {
@@ -157,6 +173,7 @@ export class SshLink extends EventEmitter {
       }
       this.client = result.client;
       this.fingerprint = result.hostKeyFingerprint;
+      this.hostKeyMismatch = null;
       resolved = true;
       this.attempt = 0;
       this.since = new Date().toISOString();
@@ -170,6 +187,13 @@ export class SshLink extends EventEmitter {
       const message = summarizeError(error);
       this.lastError = message;
       this.client = null;
+      if (error instanceof HostKeyMismatchError) {
+        // 指纹不一致时停止自动重连，等待用户明确确认新指纹。
+        this.hostKeyMismatch = { expected: error.expected, actual: error.actual };
+        this.setState('error');
+        this.logger.warn('ssh', `主机指纹已变更，已阻止连接：期望 ${error.expected}，实际 ${error.actual}`);
+        throw error;
+      }
       this.logger.error('ssh', `连接失败：${message}`);
       this.setState('reconnecting');
       if (!resolved) {

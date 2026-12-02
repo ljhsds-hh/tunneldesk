@@ -92,7 +92,11 @@ export function runCommand(
 
 /** Runs Windows PowerShell with -EncodedCommand to avoid quoting problems. */
 export async function runPowerShell(script: string, timeoutMs = 20000): Promise<CommandResult> {
-  const wrapped = `$ProgressPreference = 'SilentlyContinue'; ${script}`;
+  // UTF-8 output keeps Chinese text in logs readable on non-UTF-8 systems.
+  const wrapped =
+    "$ProgressPreference = 'SilentlyContinue'; " +
+    'try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}; ' +
+    script;
   const encoded = Buffer.from(wrapped, 'utf16le').toString('base64');
   return runCommand(
     process.platform === 'win32' ? 'powershell.exe' : 'pwsh',

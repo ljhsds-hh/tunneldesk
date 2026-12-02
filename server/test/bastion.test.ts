@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { BASTION_LOCAL_PORT, BASTION_RESOURCE_PORT, buildTunnelArgs } from '../src/bastion/command.js';
 import { scanPortOwner } from '../src/bastion/manager.js';
 import { cipherToRdpHex, decryptPassword, encryptPassword } from '../src/bastion/dpapi.js';
 import { bastionSecrets, maskSecrets, maskValue } from '../src/bastion/mask.js';
 import { buildRdpFile } from '../src/bastion/rdp.js';
+import { loadHostCredentials } from '../src/ssh/keys.js';
 import { validateBastionInput } from '../src/bastion/validate.js';
 
 const PROFILE = {
@@ -101,6 +105,15 @@ describe('rdp file generation', () => {
     expect(content).toContain('prompt for credentials:i:1');
   });
 
+  it('keeps single-monitor mode by default', () => {
+    expect(buildRdpFile({ localPort: 51234 })).toContain('use multimon:i:0');
+  });
+
+  it('enables all monitors only when requested', () => {
+    expect(buildRdpFile({ localPort: 51234, useAllMonitors: true })).toContain('use multimon:i:1');
+    expect(buildRdpFile({ localPort: 51234, useAllMonitors: false })).toContain('use multimon:i:0');
+  });
+
   it('rejects an invalid local port', () => {
     expect(() => buildRdpFile({ localPort: 0 })).toThrow();
   });
@@ -122,6 +135,17 @@ describe.skipIf(process.platform !== 'win32')('DPAPI round-trip', () => {
     expect(await decryptPassword(cipher)).toBe(password);
     // mstsc 的 password 51:b: 需要标准 DPAPI blob（固定头部），而不是任意密文。
     expect(cipherToRdpHex(cipher).startsWith('01000000d08c9ddf0115d1118c7a00c04fc297eb')).toBe(true);
+  });
+
+  it('loads an imported private key together with its DPAPI passphrase', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-key-'));
+    const keyPath = path.join(dir, 'id_imported');
+    fs.writeFileSync(keyPath, '-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----\n');
+    const cipher = await encryptPassword('key-passphrase');
+    const credentials = await loadHostCredentials({ keyPath, keyPassphraseCipher: cipher });
+    expect(credentials.privateKey.toString('utf8')).toContain('OPENSSH PRIVATE KEY');
+    expect(credentials.passphrase).toBe('key-passphrase');
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });
 

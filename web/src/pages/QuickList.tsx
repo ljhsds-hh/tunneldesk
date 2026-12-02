@@ -17,7 +17,15 @@ function rowStateLabel(mapping: Mapping): string {
   return mapping.runtime.lastError ?? '等待隧道';
 }
 
-function QuickRow({ mapping, onCopyError }: { mapping: Mapping; onCopyError: () => void }) {
+function QuickRow({
+  mapping,
+  onCopyError,
+  onEdit,
+}: {
+  mapping: Mapping;
+  onCopyError: () => void;
+  onEdit: (mapping: Mapping) => void;
+}) {
   const tone = rowTone(mapping);
   const state = rowStateLabel(mapping);
   const shown = displayEndpoint(mapping);
@@ -37,11 +45,21 @@ function QuickRow({ mapping, onCopyError }: { mapping: Mapping; onCopyError: () 
       <code className="quick-row__addr" title={shown}>
         {shown}
       </code>
-      <CopyButton
-        value={copyValue}
-        ariaLabel={`复制「${mapping.name}」的访问地址 ${copyValue}`}
-        onError={onCopyError}
-      />
+      <div className="quick-row__actions">
+        <Button
+          variant="ghost"
+          size="sm"
+          icon={<IconEdit size={14} />}
+          onClick={() => onEdit(mapping)}
+        >
+          打开
+        </Button>
+        <CopyButton
+          value={copyValue}
+          ariaLabel={`复制「${mapping.name}」的访问地址 ${copyValue}`}
+          onError={onCopyError}
+        />
+      </div>
     </li>
   );
 }
@@ -69,12 +87,21 @@ export function QuickListPage() {
   ];
   const onCopyError = () => toast('复制失败，请手动选中地址复制', 'error');
 
+  const editMapping = (mapping: Mapping) => {
+    try {
+      sessionStorage.setItem('tunneldesk.edit-mapping', mapping.id);
+    } catch {
+      /* storage may be unavailable in private mode */
+    }
+    navigate('mappings');
+  };
+
   return (
     <>
       <PageHeader
         eyebrow="QUICK ACCESS"
         title="映射一览"
-        description="按分组快速浏览本机访问地址，点一下就能复制，直接粘贴到浏览器或远程桌面客户端。"
+        description="按分组快速浏览本机访问地址，可复制，或点「打开」进入映射编辑。"
         actions={
           <Button icon={<IconEdit />} onClick={() => navigate('mappings')}>
             管理映射
@@ -127,7 +154,12 @@ export function QuickListPage() {
                 </header>
                 <ul className="quick-list">
                   {group.items.map((mapping) => (
-                    <QuickRow key={mapping.id} mapping={mapping} onCopyError={onCopyError} />
+                    <QuickRow
+                      key={mapping.id}
+                      mapping={mapping}
+                      onCopyError={onCopyError}
+                      onEdit={editMapping}
+                    />
                   ))}
                 </ul>
               </section>

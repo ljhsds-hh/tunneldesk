@@ -68,6 +68,38 @@ export function buildRuleRemovalScript(mappingIds: string[]): string {
     .join('; ');
 }
 
+/**
+ * Lists every rule in the TunnelDesk group.
+ *
+ * `Get-NetFirewallRule -Group` raises ObjectNotFound (non-zero exit code) when
+ * the group has no members. That is a normal state - e.g. every mapping targets
+ * a third-party address reachable from B, so no rule was ever created - and must
+ * not surface as a reconciliation error, so exactly that error is swallowed and
+ * every other failure is rethrown.
+ */
+export function buildRuleListScript(): string {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    'try {',
+    `  $rules = @(Get-NetFirewallRule -Group '${RULE_GROUP}' -ErrorAction Stop)`,
+    '} catch {',
+    "  if ($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') {",
+    '    $rules = @()',
+    '  } else {',
+    '    throw',
+    '  }',
+    '}',
+    'foreach ($rule in $rules) {',
+    '  $pf = $rule | Get-NetFirewallPortFilter',
+    '  $protocol = $pf.Protocol',
+    "  if ($protocol -is [array]) { $protocol = ($protocol -join ',') }",
+    '  $port = $pf.LocalPort',
+    "  if ($port -is [array]) { $port = ($port -join ',') }",
+    `  Write-Output ($rule.DisplayName + '|' + $rule.Direction + '|' + $rule.Enabled + '|' + $protocol + '|' + $port)`,
+    '}',
+  ].join('\n');
+}
+
 interface RuleOutcome {
   ok: number;
   failed: number;
@@ -131,6 +163,8 @@ export class FirewallManager {
   lastReconciledAt: string | null = null;
   removedOrphans = 0;
   privilege: 'unknown' | 'elevated' | 'denied' = 'unknown';
+  /** Last list failure already written to the log, to avoid one line per retry. */
+  private lastListErrorLogged: string | null = null;
 
   constructor(
     private readonly link: SshLink,
@@ -191,9 +225,11 @@ export class FirewallManager {
       const result = await this.link.exec(powershell(script), 15000);
       if (result.code !== 0) {
         this.lastError = summarizeError(cleanPowerShellError(result.stderr || result.stdout));
+        this.logger.warn('firewall', `删除 B 侧规则失败：${this.lastError}`);
       }
     } catch (error) {
       this.lastError = summarizeError(error);
+      this.logger.warn('firewall', `删除 B 侧规则失败：${this.lastError}`);
     }
     await this.refresh().catch(() => undefined);
   }
@@ -301,26 +337,28 @@ export class FirewallManager {
 
   async list(): Promise<FirewallRuleInfo[]> {
     if (!this.link.isOnline()) return this.rules;
-    const script = [
-      // Push the filter into the cmdlet: enumerating every rule on B and
-      // filtering in PowerShell is dramatically slower on a busy machine.
-      `$rules = @(Get-NetFirewallRule -Group '${RULE_GROUP}' -ErrorAction Stop)`,
-      'foreach ($rule in $rules) {',
-      '  $pf = $rule | Get-NetFirewallPortFilter',
-      '  $protocol = $pf.Protocol',
-      "  if ($protocol -is [array]) { $protocol = ($protocol -join ',') }",
-      '  $port = $pf.LocalPort',
-      "  if ($port -is [array]) { $port = ($port -join ',') }",
-      `  Write-Output ($rule.DisplayName + '|' + $rule.Direction + '|' + $rule.Enabled + '|' + $protocol + '|' + $port)`,
-      '}',
-    ].join('\n');
-    const result = await this.link.exec(powershell(script), 20000);
+    // Push the filter into the cmdlet: enumerating every rule on B and
+    // filtering in PowerShell is dramatically slower on a busy machine.
+    // An empty group is handled inside the script instead of failing the call.
+    const result = await this.link.exec(powershell(buildRuleListScript()), 20000);
     if (result.code !== 0) {
+      // Defense in depth: if an older/edge PowerShell still reports the empty
+      // group as ObjectNotFound, treat it as an empty list instead of an error.
+      if (/CmdletizationQuery_NotFound_RuleGroup/i.test(result.stderr || result.stdout)) {
+        this.rules = [];
+        this.lastListErrorLogged = null;
+        return this.rules;
+      }
       const message = cleanPowerShellError(result.stderr || result.stdout);
       if (isPrivilegeError(result)) this.privilege = 'denied';
       this.lastError = clampText(toSingleLine(message) || `读取 B 的防火墙规则失败（退出码 ${result.code}）`, 300);
+      if (this.lastListErrorLogged !== this.lastError) {
+        this.logger.warn('firewall', `读取 B 的防火墙规则失败：${this.lastError}`);
+        this.lastListErrorLogged = this.lastError;
+      }
       return this.rules;
     }
+    this.lastListErrorLogged = null;
     const parsed: FirewallRuleInfo[] = [];
     for (const line of result.stdout.split(/\r?\n/)) {
       const trimmed = line.trim();
@@ -355,6 +393,7 @@ export class FirewallManager {
   reset(): void {
     this.rules = [];
     this.lastError = null;
+    this.lastListErrorLogged = null;
     this.lastReconciledAt = null;
     this.removedOrphans = 0;
     this.privilege = 'unknown';

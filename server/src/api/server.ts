@@ -109,6 +109,18 @@ async function handleApi(app: App, req: http.IncomingMessage, res: http.ServerRe
     return;
   }
 
+  if (method === 'GET' && pathname === '/api/diagnostics') {
+    const artifact = app.diagnosticsArtifact();
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${artifact.filename}"`,
+      'Cache-Control': 'no-store',
+      'Content-Length': Buffer.byteLength(artifact.body),
+    });
+    res.end(artifact.body);
+    return;
+  }
+
   if (method === 'GET' && pathname === '/api/ports/available') {
     const preferred = Number(url.searchParams.get('port') ?? '10000');
     const port = await app.findFreePort(preferred);
@@ -130,6 +142,9 @@ async function handleApi(app: App, req: http.IncomingMessage, res: http.ServerRe
       port: Number(body.port ?? 22),
       username: asString(body.username),
       password: asString(body.password),
+      authMode: body.authMode === 'key' ? 'key' : 'password',
+      privateKey: body.privateKey === undefined ? undefined : asString(body.privateKey),
+      passphrase: body.passphrase === undefined ? undefined : asString(body.passphrase),
     });
     sendJson(res, 201, { host });
     return;
@@ -148,6 +163,28 @@ async function handleApi(app: App, req: http.IncomingMessage, res: http.ServerRe
       port: body.port === undefined ? undefined : Number(body.port),
     });
     sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  const trustFingerprintMatch = pathname.match(/^\/api\/hosts\/([^/]+)\/trust-fingerprint$/);
+  if (trustFingerprintMatch && method === 'POST') {
+    const id = decodeURIComponent(trustFingerprintMatch[1] ?? '');
+    sendJson(res, 200, { ok: true, ...(await app.trustHostFingerprint(id)) });
+    return;
+  }
+
+  const reimportKeyMatch = pathname.match(/^\/api\/hosts\/([^/]+)\/reimport-key$/);
+  if (reimportKeyMatch && method === 'POST') {
+    const id = decodeURIComponent(reimportKeyMatch[1] ?? '');
+    const body = await readJson(req);
+    sendJson(
+      res,
+      200,
+      await app.reimportHostKey(id, {
+        privateKey: asString(body.privateKey),
+        passphrase: body.passphrase === undefined ? undefined : asString(body.passphrase),
+      }),
+    );
     return;
   }
 
@@ -201,6 +238,13 @@ async function handleApi(app: App, req: http.IncomingMessage, res: http.ServerRe
       group: asString(body.group),
     });
     sendJson(res, 201, { mapping });
+    return;
+  }
+
+  const mappingTestMatch = pathname.match(/^\/api\/mappings\/([^/]+)\/test$/);
+  if (mappingTestMatch && method === 'POST') {
+    const id = decodeURIComponent(mappingTestMatch[1] ?? '');
+    sendJson(res, 200, await app.testMapping(id));
     return;
   }
 
@@ -297,6 +341,8 @@ async function handleApi(app: App, req: http.IncomingMessage, res: http.ServerRe
       rdpPassword: body.rdpPassword === undefined ? undefined : asString(body.rdpPassword),
       clearRdpPassword: body.clearRdpPassword === undefined ? undefined : Boolean(body.clearRdpPassword),
       autoStartTunnel: body.autoStartTunnel === undefined ? undefined : Boolean(body.autoStartTunnel),
+      rdpUseAllMonitors:
+        body.rdpUseAllMonitors === undefined ? undefined : Boolean(body.rdpUseAllMonitors),
     });
     sendJson(res, 200, { profile });
     return;

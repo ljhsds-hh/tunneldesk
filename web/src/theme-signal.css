@@ -1189,6 +1189,12 @@ code,
   font: 500 12px/1.5 var(--mono);
   color: var(--text-2);
 }
+.quick-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
 .quick-row--off {
   opacity: 0.55;
 }

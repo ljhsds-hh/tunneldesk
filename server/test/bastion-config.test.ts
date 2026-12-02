@@ -68,6 +68,7 @@ describe('bastion config migration', () => {
         rdpUsername: 'demo',
         rdpPasswordCipher: 'ZmFrZQ==',
         autoStartTunnel: false,
+        rdpUseAllMonitors: true,
         updatedAt: '2026-01-01T00:00:00.000Z',
       },
     });
@@ -75,7 +76,25 @@ describe('bastion config migration', () => {
     const config = await store.load();
     expect(config.bastion?.name).toBe('bastion-demo');
     expect(config.bastion?.autoStartTunnel).toBe(false);
+    expect(config.bastion?.rdpUseAllMonitors).toBe(true);
     expect(config.bastion?.rdpPasswordCipher).toBe('ZmFrZQ==');
+  });
+
+  it('defaults all-monitors to off for profiles written by older versions', async () => {
+    writeConfig({
+      version: 2,
+      bastion: {
+        name: 'bastion-demo',
+        resourceGroup: 'rg-demo',
+        targetResourceId: TARGET,
+        rdpUsername: 'demo',
+        autoStartTunnel: true,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    const store = new ConfigStore();
+    const config = await store.load();
+    expect(config.bastion?.rdpUseAllMonitors).toBe(false);
   });
 
   it('drops a tampered profile instead of feeding it to az', async () => {

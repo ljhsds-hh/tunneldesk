@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import type { HostConfig } from '../types.js';
-import { generateHostKey, openSshPublicKey } from './keys.js';
+import { generateHostKey, loadHostCredentials, openSshPublicKey } from './keys.js';
 import { connectClient, execOnClient, powershell } from './client.js';
 import { clampText, summarizeError, toSingleLine } from '../util/text.js';
 
@@ -147,14 +147,19 @@ export async function provisionHost(input: ProvisionInput): Promise<ProvisionRes
 }
 
 /** Confirms that key-only authentication is accepted by the server. */
-export async function verifyKeyLogin(host: Pick<HostConfig, 'host' | 'port' | 'username' | 'keyPath'>): Promise<boolean> {
+export async function verifyKeyLogin(
+  host: Pick<HostConfig, 'host' | 'port' | 'username' | 'keyPath' | 'hostKeyFingerprint' | 'keyPassphraseCipher'>,
+): Promise<boolean> {
   try {
+    const credentials = await loadHostCredentials(host);
     const session = await connectClient({
       host: host.host,
       port: host.port,
       username: host.username,
-      privateKeyPath: host.keyPath,
+      privateKeyPem: credentials.privateKey.toString('utf8'),
+      passphrase: credentials.passphrase,
       readyTimeoutMs: 15000,
+      expectedFingerprint: host.hostKeyFingerprint,
     });
     session.client.end();
     return true;

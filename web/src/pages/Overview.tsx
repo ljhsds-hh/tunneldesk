@@ -222,7 +222,7 @@ export function OverviewPage() {
             value={`${snap.firewall.rules.length} 条`}
             hint={
               snap.firewall.lastError
-                ? '最近一次下发失败，请检查权限'
+                ? '最近一次同步失败，详见运行日志'
                 : `上次对账 ${formatRelative(snap.firewall.lastReconciledAt)}`
             }
             tone={snap.firewall.lastError ? 'warn' : 'accent'}

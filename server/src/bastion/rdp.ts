@@ -6,6 +6,8 @@ export interface RdpFileInput {
   localPort: number;
   username?: string;
   passwordCipher?: string | null;
+  /** true 时写 use multimon:i:1，让 mstsc 使用本机全部显示器。 */
+  useAllMonitors?: boolean;
 }
 
 /**
@@ -22,7 +24,7 @@ export function buildRdpFile(input: RdpFileInput): string {
   const lines = [
     `full address:s:127.0.0.1:${port}`,
     'screen mode id:i:2',
-    'use multimon:i:0',
+    `use multimon:i:${input.useAllMonitors ? 1 : 0}`,
     'authentication level:i:2',
     input.passwordCipher ? 'prompt for credentials:i:0' : 'prompt for credentials:i:1',
     'promptcredentialonce:i:0',

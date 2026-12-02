@@ -30,6 +30,7 @@ export interface BastionPublicProfile {
   rdpUsername: string;
   hasRdpPassword: boolean;
   autoStartTunnel: boolean;
+  rdpUseAllMonitors: boolean;
   updatedAt: string;
 }
 
@@ -170,6 +171,7 @@ export interface AppSnapshot {
     lastError: string | null;
     reconnectAttempt: number;
     fingerprint: string | null;
+    hostKeyMismatch: { expected: string; actual: string } | null;
   };
   host: HostConfig | null;
   bastion: BastionSnapshot;

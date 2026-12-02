@@ -28,6 +28,9 @@ export const api = {
     port: number;
     username: string;
     password: string;
+    authMode?: 'password' | 'key';
+    privateKey?: string;
+    passphrase?: string;
   }) => request<{ host: unknown }>('/api/hosts', 'POST', input),
 
   activateHost: (id: string) => request<{ ok: boolean }>(`/api/hosts/${id}/activate`, 'POST'),
@@ -44,6 +47,10 @@ export const api = {
       `/api/hosts/${id}`,
       'DELETE',
     ),
+  trustHostFingerprint: (id: string) =>
+    request<{ ok: boolean; fingerprint: string }>(`/api/hosts/${id}/trust-fingerprint`, 'POST'),
+  reimportHostKey: (id: string, input: { privateKey: string; passphrase?: string }) =>
+    request<{ ok: boolean }>(`/api/hosts/${id}/reimport-key`, 'POST', input),
 
   saveBastion: (input: Record<string, unknown>) => request<{ profile: unknown }>('/api/bastion', 'PUT', input),
   resetBastion: () => request<{ ok: boolean }>('/api/bastion', 'DELETE'),
@@ -54,6 +61,8 @@ export const api = {
 
   createMapping: (input: Record<string, unknown>) =>
     request<{ mapping: unknown }>('/api/mappings', 'POST', input),
+  testMapping: (id: string) =>
+    request<{ ok: boolean; ms: number; message: string }>(`/api/mappings/${id}/test`, 'POST'),
   updateMapping: (id: string, input: Record<string, unknown>) =>
     request<{ mapping: unknown }>(`/api/mappings/${id}`, 'PATCH', input),
   deleteMapping: (id: string) => request<{ ok: boolean }>(`/api/mappings/${id}`, 'DELETE'),
