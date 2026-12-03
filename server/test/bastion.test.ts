@@ -110,8 +110,23 @@ describe('rdp file generation', () => {
   });
 
   it('enables all monitors only when requested', () => {
-    expect(buildRdpFile({ localPort: 51234, useAllMonitors: true })).toContain('use multimon:i:1');
-    expect(buildRdpFile({ localPort: 51234, useAllMonitors: false })).toContain('use multimon:i:0');
+    const multi = buildRdpFile({ localPort: 51234, useAllMonitors: true, monitorIds: [0, 1] });
+    expect(multi).toContain('use multimon:i:1');
+    expect(multi).toContain('selectedmonitors:s:0,1');
+    expect(
+      buildRdpFile({ localPort: 51234, useAllMonitors: false, monitorIds: [0, 1] }),
+    ).toContain('use multimon:i:0');
+  });
+
+  it('keeps the primary display first in selectedmonitors', () => {
+    const content = buildRdpFile({ localPort: 51234, useAllMonitors: true, monitorIds: [1, 0] });
+    expect(content).toContain('selectedmonitors:s:1,0');
+  });
+
+  it('falls back to single monitor when only one display is active', () => {
+    const single = buildRdpFile({ localPort: 51234, useAllMonitors: true, monitorIds: [0] });
+    expect(single).toContain('use multimon:i:0');
+    expect(single).not.toContain('selectedmonitors');
   });
 
   it('rejects an invalid local port', () => {

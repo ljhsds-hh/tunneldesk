@@ -6,8 +6,10 @@ export interface RdpFileInput {
   localPort: number;
   username?: string;
   passwordCipher?: string | null;
-  /** true 时写 use multimon:i:1，让 mstsc 使用本机全部显示器。 */
+  /** true 时启用 mstsc 多显示器；需要同时提供 monitorIds。 */
   useAllMonitors?: boolean;
+  /** 本机活动显示器 ID，第一项作为远程会话主屏。 */
+  monitorIds?: number[];
 }
 
 /**
@@ -20,11 +22,20 @@ export function buildRdpFile(input: RdpFileInput): string {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('RDP 本地端口不合法');
   }
+  const monitorIds = Array.from(
+    new Set(
+      (input.monitorIds ?? []).filter(
+        (id) => Number.isInteger(id) && id >= 0 && id < 16,
+      ),
+    ),
+  );
+  const useMultiMonitors = Boolean(input.useAllMonitors) && monitorIds.length > 1;
 
   const lines = [
     `full address:s:127.0.0.1:${port}`,
     'screen mode id:i:2',
-    `use multimon:i:${input.useAllMonitors ? 1 : 0}`,
+    `use multimon:i:${useMultiMonitors ? 1 : 0}`,
+    ...(useMultiMonitors ? [`selectedmonitors:s:${monitorIds.join(',')}`] : []),
     'authentication level:i:2',
     input.passwordCipher ? 'prompt for credentials:i:0' : 'prompt for credentials:i:1',
     'promptcredentialonce:i:0',

@@ -23,6 +23,33 @@ import { AzTunnel, type TunnelExitInfo } from './tunnel.js';
 
 const MAX_RESTARTS = 5;
 const RESTART_DELAYS = [1000, 2000, 4000, 8000, 15000, 30000];
+
+/** mstsc 的 selectedmonitors 需要实际显示器 ID；失败时退回单屏。 */
+async function detectMonitorIds(): Promise<number[]> {
+  if (process.platform !== 'win32') return [0];
+  try {
+    const result = await runPowerShell(
+      [
+        'Add-Type -AssemblyName System.Windows.Forms;',
+        '$screens = [System.Windows.Forms.Screen]::AllScreens;',
+        '$ordered = @($screens | Where-Object { $_.Primary }) + @($screens | Where-Object { -not $_.Primary } | Sort-Object DeviceName);',
+        "$ordered | ForEach-Object { if ($_.DeviceName -match 'DISPLAY(\\d+)$') { [int]$Matches[1] - 1 } }",
+      ].join(' '),
+      8000,
+    );
+    const ids = Array.from(
+      new Set(
+        result.stdout
+          .split(/\r?\n/)
+          .map((line) => Number.parseInt(line.trim(), 10))
+          .filter((id) => Number.isInteger(id) && id >= 0 && id < 16),
+      ),
+    );
+    return ids.length > 0 ? ids : [0];
+  } catch {
+    return [0];
+  }
+}
 const DIAGNOSTIC_LIMIT = 200;
 
 interface RdpSession {
@@ -204,6 +231,13 @@ export class BastionManager extends EventEmitter {
       if (!session.tunnel.isReady()) throw new Error('az 进程在就绪后立即退出');
       session.info.pid = session.tunnel.pid;
 
+      const monitorIds = profile.rdpUseAllMonitors ? await detectMonitorIds() : [];
+      if (profile.rdpUseAllMonitors) {
+        this.options.logger.info(
+          'bastion',
+          `远程桌面多屏：检测到 ${monitorIds.length} 台显示器（ID ${monitorIds.join(',')}）`,
+        );
+      }
       const file = path.join(this.options.dataDir(), 'rdp', `${id}.rdp`);
       writeRdpFile(
         file,
@@ -212,6 +246,7 @@ export class BastionManager extends EventEmitter {
           username: profile.rdpUsername,
           passwordCipher: profile.rdpPasswordCipher,
           useAllMonitors: profile.rdpUseAllMonitors,
+          monitorIds,
         }),
       );
       session.rdpFile = file;

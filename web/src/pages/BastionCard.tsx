@@ -267,6 +267,20 @@ export function BastionCard() {
     setConfirmReset(false);
   };
 
+  const setRdpMonitors = async (next: boolean) => {
+    if (!profile || profile.rdpUseAllMonitors === next) return;
+    setBusy('toggle');
+    try {
+      await api.saveBastion({ rdpUseAllMonitors: next });
+      toast(next ? '远程桌面将使用全部显示器' : '远程桌面仅使用主显示器', 'ok');
+      await refresh();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
   return (
     <Card className="panel bastion-card">
       <div className="card-head">
@@ -402,6 +416,31 @@ export function BastionCard() {
                 </div>
               </div>
             ) : null}
+
+            <div className="rdp-display-row">
+              <div>
+                <strong>远程桌面显示器</strong>
+                <p className="muted small">下次打开远程桌面时生效</p>
+              </div>
+              <div className="segmented segmented--sm">
+                <button
+                  type="button"
+                  className={!profile.rdpUseAllMonitors ? 'is-active' : ''}
+                  disabled={busy !== null}
+                  onClick={() => void setRdpMonitors(false)}
+                >
+                  仅主屏
+                </button>
+                <button
+                  type="button"
+                  className={profile.rdpUseAllMonitors ? 'is-active' : ''}
+                  disabled={busy !== null}
+                  onClick={() => void setRdpMonitors(true)}
+                >
+                  全部显示器
+                </button>
+              </div>
+            </div>
 
             <div className="tunnel-box__actions">
               {ready ? (
