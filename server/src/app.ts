@@ -43,7 +43,8 @@ import { BASTION_LOCAL_PORT } from './bastion/command.js';
 import { encryptPassword } from './bastion/dpapi.js';
 import { cleanRdpDir } from './bastion/rdp.js';
 import { validateBastionInput } from './bastion/validate.js';
-import { VmPowerController, isVmStoppedOrStopping } from './bastion/vm.js';
+import { VmPowerController, isVmStoppedOrStopping, resolveGuardDecision } from './bastion/vm.js';
+import { maskSecrets } from './bastion/mask.js';
 import { buildDiagnosticsReport } from './util/diagnostics.js';
 import { APP_VERSION } from './version.js';
 
@@ -88,6 +89,17 @@ export interface MappingInput {
   syncFirewall?: boolean;
   autoStart?: boolean;
   group?: string;
+}
+
+const VM_GUARD_TTL_MS = 5 * 60_000;
+const VM_STOPPED_MESSAGE = 'VM 当前已关机，请先在「连接管理 → Azure Bastion → VM 电源」启动';
+const RESTORE_TUNNEL_RETRY_MS = 10_000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref();
+  });
 }
 
 export class AppError extends Error {
@@ -138,6 +150,8 @@ export class App extends EventEmitter {
       logger: this.logger,
       profile: () => this.store.get().bastion,
       dataDir: () => appDataDir(),
+      // 隧道意外退出时先读一次电源相位：VM 已被外部停机就不再空转重连。
+      readPowerPhase: () => this.vmPower.readPhase().catch(() => null),
     });
     this.vmPower = new VmPowerController({
       logger: this.logger,
@@ -785,7 +799,7 @@ export class App extends EventEmitter {
         });
       }
     }
-    return publicBastionProfile(profile) as BastionPublicProfile;
+    return publicBastionProfile(profile);
   }
 
   async resetBastion(): Promise<void> {
@@ -882,14 +896,15 @@ export class App extends EventEmitter {
   /**
    * Blocks tunnel-dependent actions when the VM is known to be stopped. The
    * cached phase is used first so ordinary connects do not pay for an extra
-   * `az` call; a fresh read only happens while the phase is still unknown.
+   * `az` call; a stale "stopped" verdict is re-checked once before the caller
+   * is refused, so a VM started elsewhere is not blocked forever.
    */
   private async assertVmRunning(): Promise<void> {
-    const cached = this.vmPower.snapshot().phase;
-    const phase = cached === 'unknown' ? await this.readVmPowerSafe() : cached;
-    if (phase && isVmStoppedOrStopping(phase)) {
-      throw new AppError('VM 当前已关机，请先在「连接管理 → Azure Bastion → VM 电源」启动', 409);
-    }
+    const decision = resolveGuardDecision(this.vmPower.snapshot(), Date.now(), VM_GUARD_TTL_MS);
+    if (decision === 'running') return;
+    if (decision === 'blocked') throw new AppError(VM_STOPPED_MESSAGE, 409);
+    const phase = await this.readVmPowerSafe();
+    if (phase && isVmStoppedOrStopping(phase)) throw new AppError(VM_STOPPED_MESSAGE, 409);
   }
 
   /** 自动拉起隧道前先确认 VM 在运行；读不到状态时保持原有行为。 */
@@ -917,8 +932,14 @@ export class App extends EventEmitter {
         return;
       } catch (error) {
         lastError = error;
-        this.logger.warn('bastion', `恢复 50022 隧道失败（第 ${attempt}/3 次）：${summarizeError(error, 200)}`);
-        if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 10_000));
+        this.logger.warn(
+          'bastion',
+          maskSecrets(
+            `恢复 50022 隧道失败（第 ${attempt}/3 次）：${summarizeError(error, 200)}`,
+            profile,
+          ),
+        );
+        if (attempt < 3) await sleep(RESTORE_TUNNEL_RETRY_MS);
       }
     }
     throw lastError;

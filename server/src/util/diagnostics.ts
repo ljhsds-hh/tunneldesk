@@ -1,6 +1,6 @@
 import os from 'node:os';
 import type { AppSnapshot, BastionProfile } from '../types.js';
-import { bastionSecrets } from '../bastion/mask.js';
+import { bastionSecrets, redactSecrets } from '../bastion/mask.js';
 
 export interface DiagnosticsInput {
   snapshot: AppSnapshot;
@@ -21,11 +21,7 @@ export function buildDiagnosticsReport(input: DiagnosticsInput): { filename: str
     .filter((value): value is string => Boolean(value))
     .sort((a, b) => b.length - a.length);
 
-  const scrub = (value: string): string => {
-    let text = value;
-    for (const secret of secrets) text = text.split(secret).join('***');
-    return text;
-  };
+  const scrub = (value: string): string => redactSecrets(value, secrets);
 
   payload.dataDir = '***';
   if (payload.host) payload.host.keyPath = '***';
@@ -52,6 +48,10 @@ export function buildDiagnosticsReport(input: DiagnosticsInput): { filename: str
     : null;
   payload.bastion.tunnel.diagnostics = payload.bastion.tunnel.diagnostics.map(scrub);
   payload.bastion.vm.lastError = payload.bastion.vm.lastError ? scrub(payload.bastion.vm.lastError) : null;
+  payload.bastion.rdpSessions = payload.bastion.rdpSessions.map((session) => ({
+    ...session,
+    lastError: session.lastError ? scrub(session.lastError) : null,
+  }));
 
   const generatedAt = new Date().toISOString();
   const report = {

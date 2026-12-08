@@ -47,6 +47,10 @@ interface AppContextValue {
   toggleTheme: () => void;
   /** 这台电脑是否已验证能启动并释放当前配置的 VM。 */
   vmPowerVerified: boolean;
+  /** 首次使用提醒是否已确认（绑定当前 VM；授权失败后需要重新确认）。 */
+  vmPowerAcked: boolean;
+  /** 确认首次使用提醒；记录与「已验证」标记存在一起。 */
+  ackPowerNotice: () => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -170,14 +174,38 @@ export default function App() {
   }, [snap?.serverTime]);
 
   // 电源操作在后台执行，结算必须挂在常驻组件上，用户切走页面也不能漏记。
-  const vmPowerVerified = useVmPowerVerification(
+  const verification = useVmPowerVerification(
     snap?.bastion.vm ?? null,
     snap?.bastion.profile?.targetResourceId ?? null,
-  ).powerVerified;
+  );
 
   const value = useMemo<AppContextValue>(
-    () => ({ snap, refresh, toast, history, route, navigate, theme, toggleTheme, vmPowerVerified }),
-    [snap, refresh, toast, history, route, navigate, theme, toggleTheme, vmPowerVerified],
+    () => ({
+      snap,
+      refresh,
+      toast,
+      history,
+      route,
+      navigate,
+      theme,
+      toggleTheme,
+      vmPowerVerified: verification.powerVerified,
+      vmPowerAcked: verification.acked,
+      ackPowerNotice: verification.ackNotice,
+    }),
+    [
+      snap,
+      refresh,
+      toast,
+      history,
+      route,
+      navigate,
+      theme,
+      toggleTheme,
+      verification.powerVerified,
+      verification.acked,
+      verification.ackNotice,
+    ],
   );
 
   const Page =

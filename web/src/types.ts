@@ -67,6 +67,8 @@ export type VmPowerPhase = 'unknown' | 'starting' | 'running' | 'stopping' | 'st
 export type VmPowerOperation = 'start' | 'deallocate';
 
 export interface VmPowerCompleted {
+  /** 产生这条结果的服务端进程标识；重启后 seq 从 1 重新计数，前端据此重置游标。 */
+  bootId: string;
   /** 每次电源操作结束递增；前端据此判断这条结果是否已经处理过。 */
   seq: number;
   action: VmPowerOperation;
@@ -79,6 +81,8 @@ export interface VmPowerCompleted {
 export interface VmPowerSnapshot {
   phase: VmPowerPhase;
   operation: VmPowerOperation | null;
+  /** 上一个操作被打断后的收尾状态；期间不接受新操作。 */
+  draining: boolean;
   lastCompleted: VmPowerCompleted | null;
   checkedAt: string | null;
   lastError: string | null;

@@ -15,9 +15,22 @@ export function bastionSecrets(profile: BastionSecrets | null): string[] {
 
 /** 在任何出口（日志、错误、诊断面板）替换掉三个敏感值。 */
 export function maskSecrets(text: string, profile: BastionSecrets | null): string {
+  return redactSecrets(String(text ?? ''), bastionSecrets(profile));
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 按长度降序替换一组敏感值。大小写不敏感：az 可能对资源 ID 中的段做大小写
+ * 规范化（如 resourcegroups），精确替换会漏脱敏。
+ */
+export function redactSecrets(text: string, secrets: string[]): string {
   let result = stripAnsi(String(text ?? ''));
-  for (const secret of bastionSecrets(profile)) {
-    result = result.split(secret).join('***');
+  for (const secret of secrets) {
+    if (!secret) continue;
+    result = result.replace(new RegExp(escapeRegExp(secret), 'gi'), '***');
   }
   return result;
 }

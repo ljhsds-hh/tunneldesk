@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import type {
   BastionProfile,
   VmPowerCompleted,
@@ -36,6 +37,7 @@ const AUTHORIZATION_HINT =
 export const AZ_NOT_FOUND_MESSAGE = '未找到 Azure CLI（az），请确认已安装且在 PATH 中';
 
 const TIMEOUT_MESSAGE = '电源命令超时，Azure 侧可能仍在执行，请稍后刷新状态确认';
+const READ_TIMEOUT_MESSAGE = '读取电源状态超时，请稍后重试';
 
 export interface PowerErrorInfo {
   message: string;
@@ -92,6 +94,9 @@ export function describePowerError(text: string, profile: BastionSecrets | null)
   const masked = toSingleLine(maskSecrets(String(text ?? ''), profile));
   if (!masked) return { message: 'VM 电源操作失败', authorizationFailed: false };
   if (AUTHORIZATION_FAILED.test(masked)) return { message: AUTHORIZATION_HINT, authorizationFailed: true };
+  if (masked.includes(AZ_NOT_FOUND_MESSAGE)) {
+    return { message: AZ_NOT_FOUND_MESSAGE, authorizationFailed: false };
+  }
   if (AZ_NOT_FOUND.test(masked)) {
     return { message: AZ_NOT_FOUND_MESSAGE, authorizationFailed: false };
   }
@@ -99,6 +104,27 @@ export function describePowerError(text: string, profile: BastionSecrets | null)
     return { message: 'Azure CLI 未登录或不可用，请先在命令行执行 az login', authorizationFailed: false };
   }
   return { message: clampText(masked, 300), authorizationFailed: false };
+}
+
+export type GuardDecision = 'running' | 'blocked' | 'verify';
+
+/**
+ * Tunnel-guard decision from the published snapshot: `blocked` stops the
+ * caller right away, `verify` asks for a fresh read first. A stale phase that
+ * says "running" stays `running` so ordinary connects never pay for an `az`
+ * call; only a stale *stop* is re-checked before the caller is refused.
+ */
+export function resolveGuardDecision(
+  snapshot: { phase: VmPowerPhase; checkedAt: string | null },
+  nowMs: number,
+  ttlMs: number,
+): GuardDecision {
+  const { phase, checkedAt } = snapshot;
+  if (phase === 'unknown') return 'verify';
+  if (!isVmStoppedOrStopping(phase)) return 'running';
+  const parsed = checkedAt ? Date.parse(checkedAt) : Number.NaN;
+  const fresh = Number.isFinite(parsed) && nowMs - parsed <= ttlMs;
+  return fresh ? 'blocked' : 'verify';
 }
 
 export interface VmPowerControllerOptions {
@@ -146,6 +172,12 @@ export class VmPowerController extends EventEmitter {
   private lastProfile: BastionProfile | null = null;
   /** 配置变更、取消或新操作开始时递增；过期的异步结果一律丢弃。 */
   private generation = 0;
+  /**
+   * 操作被 reset/cancel 打断后，其 az 调用可能仍在执行；置位期间不接受
+   * 新的电源操作，避免新旧两条电源命令并发。az 调用结束后由 finally 清除。
+   */
+  private draining = false;
+  private readonly bootId = randomUUID();
   private readonly runAz: (args: string[], timeoutMs: number) => Promise<CommandResult>;
 
   constructor(private readonly options: VmPowerControllerOptions) {
@@ -157,6 +189,7 @@ export class VmPowerController extends EventEmitter {
     return {
       phase: this.phase,
       operation: this.operation,
+      draining: this.draining,
       lastCompleted: this.lastCompleted,
       checkedAt: this.checkedAt,
       lastError: this.lastError,
@@ -165,18 +198,18 @@ export class VmPowerController extends EventEmitter {
   }
 
   isBusy(): boolean {
-    return this.operation !== null;
+    return this.operation !== null || this.draining;
   }
 
   /**
    * Reads the power state once. Returns `null` when the state could not be
-   * determined — while an operation is running, when the read fails, or when
-   * the configuration changed mid-read — so callers never mistake a stale or
-   * optimistic phase for a fresh one.
+   * determined — while an operation is running or draining, when the read
+   * fails, or when the configuration changed mid-read — so callers never
+   * mistake a stale or optimistic phase for a fresh one.
    */
   async readPhase(): Promise<VmPowerPhase | null> {
     const resourceId = this.requireProfile().targetResourceId;
-    if (this.operation) return null;
+    if (this.operation || this.draining) return null;
     const generation = this.generation;
     try {
       const phase = await this.readState(resourceId, generation);
@@ -208,8 +241,11 @@ export class VmPowerController extends EventEmitter {
   /** 配置被修改或重置：丢弃在途操作的结果并清空全部电源状态。 */
   reset(): void {
     this.generation += 1;
+    if (this.operation) {
+      this.operation = null;
+      this.draining = true;
+    }
     this.phase = 'unknown';
-    this.operation = null;
     this.lastCompleted = null;
     this.checkedAt = null;
     this.clearError();
@@ -221,6 +257,7 @@ export class VmPowerController extends EventEmitter {
     this.generation += 1;
     if (this.operation) {
       this.operation = null;
+      this.draining = true;
       this.phase = 'unknown';
       this.lastError = '程序即将退出，电源操作已中止；Azure 侧可能仍在执行，请稍后刷新状态确认';
       this.authorizationFailed = false;
@@ -242,6 +279,7 @@ export class VmPowerController extends EventEmitter {
 
   private beginOperation(operation: VmPowerOperation): string {
     const profile = this.requireProfile();
+    if (this.draining) throw new Error('上一个电源操作仍在收尾，请稍候再试');
     if (this.operation) throw new Error('已有电源操作正在进行');
     this.generation += 1;
     this.operation = operation;
@@ -289,7 +327,8 @@ export class VmPowerController extends EventEmitter {
       await this.options.afterRunning();
     } catch (error) {
       // The VM itself is up; a tunnel failure is reported by the Bastion snapshot.
-      this.options.logger.warn('vm', `恢复 50022 隧道失败：${summarizeError(error, 200)}`);
+      const text = maskSecrets(`恢复 50022 隧道失败：${summarizeError(error, 200)}`, this.secrets());
+      this.options.logger.warn('vm', text);
     }
   }
 
@@ -298,6 +337,7 @@ export class VmPowerController extends EventEmitter {
     const isStart = action === 'start';
     let lastRead: VmPowerPhase = this.phase;
     let optimistic = false;
+    let powerStarted = false;
     let executed = false;
     let stoppedTunnels = false;
     let failed = false;
@@ -316,8 +356,11 @@ export class VmPowerController extends EventEmitter {
       if (!isStart) {
         await this.options.beforeStop();
         stoppedTunnels = true;
+        // beforeStop 可能等待数秒；期间配置被改/被重置的话，不再对旧 VM 下发电源命令。
+        if (generation !== this.generation) return;
       }
 
+      powerStarted = true;
       this.phase = isStart ? 'starting' : 'stopping';
       optimistic = true;
       this.emit('change');
@@ -341,7 +384,7 @@ export class VmPowerController extends EventEmitter {
       if (isTimeoutError(error)) {
         // 本地超时不代表 ARM 侧停止执行，回滚成旧相位会让界面给出错误结论。
         this.phase = 'unknown';
-        this.recordFailure(new Error(TIMEOUT_MESSAGE));
+        this.recordFailure(new Error(powerStarted ? TIMEOUT_MESSAGE : READ_TIMEOUT_MESSAGE));
       } else {
         // 失败的操作不能让界面长期停在「启动中 / 停止中」。
         if (optimistic) this.phase = lastRead;
@@ -352,10 +395,15 @@ export class VmPowerController extends EventEmitter {
         await this.restoreTunnel();
       }
     } finally {
+      if (this.draining) {
+        this.draining = false;
+        this.emit('change');
+      }
       if (generation === this.generation) {
         this.operation = null;
         this.completedSeq += 1;
         this.lastCompleted = {
+          bootId: this.bootId,
           seq: this.completedSeq,
           action,
           executed,

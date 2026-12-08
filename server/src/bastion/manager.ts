@@ -10,6 +10,7 @@ import type {
   PortOwnerInfo,
   RdpSessionInfo,
   TunnelPhase,
+  VmPowerPhase,
 } from '../types.js';
 import { newId } from '../util/paths.js';
 import { findFreePort, isPortFree } from '../util/net.js';
@@ -19,6 +20,7 @@ import { clampText, summarizeError, toSingleLine } from '../util/text.js';
 import { BASTION_LOCAL_PORT, BASTION_RESOURCE_PORT, RDP_RESOURCE_PORT, locateAzureCli } from './command.js';
 import { buildRdpFile, writeRdpFile } from './rdp.js';
 import { maskSecrets } from './mask.js';
+import { isVmStoppedOrStopping } from './vm.js';
 import { AzTunnel, type TunnelExitInfo } from './tunnel.js';
 
 const MAX_RESTARTS = 5;
@@ -64,6 +66,8 @@ export interface BastionManagerOptions {
   logger: Logger;
   profile: () => BastionProfile | null;
   dataDir: () => string;
+  /** 自动重连前探测一次电源相位；VM 已停机时跳过必然失败的重试。 */
+  readPowerPhase?: () => Promise<VmPowerPhase | null>;
 }
 
 function delay(ms: number): Promise<void> {
@@ -73,6 +77,8 @@ function delay(ms: number): Promise<void> {
   });
 }
 
+export function publicBastionProfile(profile: BastionProfile): BastionPublicProfile;
+export function publicBastionProfile(profile: BastionProfile | null): BastionPublicProfile | null;
 export function publicBastionProfile(profile: BastionProfile | null): BastionPublicProfile | null {
   if (!profile) return null;
   return {
@@ -417,6 +423,19 @@ export class BastionManager extends EventEmitter {
     this.restarting = true;
     const epoch = this.epoch;
     try {
+      // VM 在门户侧被停机后隧道必然起不来；先读一次电源相位，避免空转重试刷屏。
+      const phase = this.options.readPowerPhase
+        ? await this.options.readPowerPhase().catch(() => null)
+        : null;
+      if (epoch !== this.epoch) return;
+      if (phase && isVmStoppedOrStopping(phase)) {
+        this.phase = 'failed';
+        this.restartAttempt = 0;
+        this.lastError = `检测到 VM 已停机（${phase}），已跳过自动重连；请在「VM 电源」中启动后再连接`;
+        this.options.logger.warn('bastion', this.lastError);
+        this.emit('change');
+        return;
+      }
       for (let attempt = 1; attempt <= MAX_RESTARTS; attempt += 1) {
         this.restartAttempt = attempt;
         this.phase = 'restarting';

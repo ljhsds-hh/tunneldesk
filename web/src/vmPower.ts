@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { VmPowerCompleted, VmPowerSnapshot } from './types';
 
 export const ID_PLACEHOLDER = '<VM 资源 ID>';
@@ -7,7 +7,6 @@ export const ACCOUNT_MAX_LENGTH = 128;
 /** 拼进命令行前限制字符集，并禁止以 - 开头（会被 az 当成选项）。 */
 const ACCOUNT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9@._-]*$/;
 
-const ACK_KEY = 'tunneldesk-vm-power-ack';
 const VERIFIED_KEY = 'tunneldesk-vm-power-verified';
 const SEQ_KEY = 'tunneldesk-vm-power-seq';
 
@@ -62,15 +61,24 @@ export interface VerificationRecord {
   targetResourceId: string;
   start: boolean;
   deallocate: boolean;
+  /** 首次使用提醒已确认；绑定同一台 VM，授权失败后需要重新确认。 */
+  acked: boolean;
 }
 
+/** 序号游标：携带产生结果的服务端进程标识，重启后重新结算。 */
+export interface SeqCursor {
+  bootId: string;
+  seq: number;
+}
+
+/** 「已验证」状态对组件暴露的视图。 */
 export interface VerificationState {
   start: boolean;
   deallocate: boolean;
   powerVerified: boolean;
+  /** 首次使用提醒已确认（绑定当前 VM）。 */
+  acked: boolean;
 }
-
-const EMPTY_STATE: VerificationState = { start: false, deallocate: false, powerVerified: false };
 
 function readItem(key: string): string | null {
   try {
@@ -89,12 +97,21 @@ function writeItem(key: string, value: string | null): void {
   }
 }
 
-export function readAck(): boolean {
-  return readItem(ACK_KEY) === '1';
+/** 旧版本存的是纯数字序号；没有 bootId 的游标视为无效，重新结算一次无害。 */
+export function parseCursor(raw: string | null): SeqCursor | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<SeqCursor>;
+    if (typeof parsed.bootId !== 'string' || !parsed.bootId) return null;
+    if (typeof parsed.seq !== 'number' || !Number.isInteger(parsed.seq) || parsed.seq <= 0) return null;
+    return { bootId: parsed.bootId, seq: parsed.seq };
+  } catch {
+    return null;
+  }
 }
 
-export function writeAck(): void {
-  writeItem(ACK_KEY, '1');
+function readCursor(): SeqCursor | null {
+  return parseCursor(readItem(SEQ_KEY));
 }
 
 function readRecord(): VerificationRecord | null {
@@ -107,38 +124,41 @@ function readRecord(): VerificationRecord | null {
       targetResourceId: parsed.targetResourceId,
       start: parsed.start === true,
       deallocate: parsed.deallocate === true,
+      acked: parsed.acked === true,
     };
   } catch {
     return null;
   }
 }
 
-function readSeq(): number {
-  const raw = Number(readItem(SEQ_KEY));
-  return Number.isInteger(raw) && raw > 0 ? raw : 0;
-}
-
 /**
- * 纯函数：给定已处理的序号与当前记录，决定是否需要更新「已验证」记录。
- * 只有真正执行过 az 电源命令且成功的操作才算验证；权限失败会清除对应标记。
+ * 纯函数：给定已处理的游标与当前记录，决定是否需要更新「已验证」记录。
+ * 只有真正执行过 az 电源命令且成功的操作才算验证；权限失败会清除对应标记
+ * 并让首次提醒重新出现。服务端重启（bootId 变化）后序号从小数字重新计数，
+ * 游标里没有这个 bootId 时一律按未处理结算。
  */
 export function resolveVerification(
   record: VerificationRecord | null,
   targetResourceId: string,
   completed: VmPowerCompleted | null,
-  processedSeq: number,
-): { record: VerificationRecord; processedSeq: number } | null {
-  if (!completed || completed.seq <= processedSeq) return null;
+  cursor: SeqCursor | null,
+): { record: VerificationRecord; cursor: SeqCursor } | null {
+  if (!completed) return null;
+  if (cursor && cursor.bootId === completed.bootId && completed.seq <= cursor.seq) return null;
 
   const base: VerificationRecord =
     record && record.targetResourceId === targetResourceId
-      ? { ...record }
-      : { targetResourceId, start: false, deallocate: false };
+      ? { ...record, acked: record.acked === true }
+      : { targetResourceId, start: false, deallocate: false, acked: false };
 
-  if (completed.authorizationFailed) base[completed.action] = false;
-  else if (completed.executed && completed.ok) base[completed.action] = true;
+  if (completed.authorizationFailed) {
+    base[completed.action] = false;
+    base.acked = false;
+  } else if (completed.executed && completed.ok) {
+    base[completed.action] = true;
+  }
 
-  return { record: base, processedSeq: completed.seq };
+  return { record: base, cursor: { bootId: completed.bootId, seq: completed.seq } };
 }
 
 /**
@@ -148,22 +168,35 @@ export function resolveVerification(
 export function useVmPowerVerification(
   vm: VmPowerSnapshot | null,
   targetResourceId: string | null,
-): VerificationState {
+): VerificationState & { ackNotice: () => void } {
   const [record, setRecord] = useState<VerificationRecord | null>(readRecord);
 
   useEffect(() => {
     if (!vm || !targetResourceId) return;
-    const next = resolveVerification(readRecord(), targetResourceId, vm.lastCompleted, readSeq());
+    const next = resolveVerification(readRecord(), targetResourceId, vm.lastCompleted, readCursor());
     if (!next) return;
     writeItem(VERIFIED_KEY, JSON.stringify(next.record));
-    writeItem(SEQ_KEY, String(next.processedSeq));
+    writeItem(SEQ_KEY, JSON.stringify(next.cursor));
     setRecord(next.record);
-  }, [vm?.lastCompleted?.seq, targetResourceId]);
+  }, [vm?.lastCompleted?.seq, vm?.lastCompleted?.bootId, targetResourceId]);
 
-  if (!record || !targetResourceId || record.targetResourceId !== targetResourceId) return EMPTY_STATE;
+  const ackNotice = useCallback(() => {
+    if (!targetResourceId) return;
+    const current = readRecord();
+    const base: VerificationRecord =
+      current && current.targetResourceId === targetResourceId
+        ? { ...current, acked: true }
+        : { targetResourceId, start: false, deallocate: false, acked: true };
+    writeItem(VERIFIED_KEY, JSON.stringify(base));
+    setRecord(base);
+  }, [targetResourceId]);
+
+  const bound = record && targetResourceId && record.targetResourceId === targetResourceId ? record : null;
   return {
-    start: record.start,
-    deallocate: record.deallocate,
-    powerVerified: record.start && record.deallocate,
+    start: bound?.start ?? false,
+    deallocate: bound?.deallocate ?? false,
+    powerVerified: bound ? bound.start && bound.deallocate : false,
+    acked: bound?.acked === true,
+    ackNotice,
   };
 }

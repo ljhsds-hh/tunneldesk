@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { App } from '../src/app.js';
-import type { BastionProfile } from '../src/types.js';
+import type { BastionProfile, VmPowerPhase } from '../src/types.js';
 import { Logger } from '../src/util/logger.js';
 import type { CommandResult } from '../src/util/process.js';
 import {
@@ -15,6 +15,7 @@ import {
   describePowerError,
   isVmStoppedOrStopping,
   parsePowerState,
+  resolveGuardDecision,
 } from '../src/bastion/vm.js';
 
 const ID =
@@ -99,6 +100,35 @@ describe('isVmStoppedOrStopping', () => {
   });
 });
 
+describe('resolveGuardDecision', () => {
+  const NOW = Date.parse('2026-12-08T12:00:00.000Z');
+  const TTL = 5 * 60_000;
+  const fresh = (phase: VmPowerPhase) => ({ phase, checkedAt: '2026-12-08T11:58:00.000Z' });
+  const stale = (phase: VmPowerPhase) => ({ phase, checkedAt: '2026-12-08T11:50:00.000Z' });
+
+  it('verifies an unknown phase', () => {
+    expect(resolveGuardDecision({ phase: 'unknown', checkedAt: null }, NOW, TTL)).toBe('verify');
+  });
+
+  it('blocks a fresh stopped phase without spending another read', () => {
+    expect(resolveGuardDecision(fresh('deallocated'), NOW, TTL)).toBe('blocked');
+    expect(resolveGuardDecision(fresh('stopped'), NOW, TTL)).toBe('blocked');
+    expect(resolveGuardDecision(fresh('stopping'), NOW, TTL)).toBe('blocked');
+  });
+
+  it('re-verifies a stale stopped phase so an externally started VM is not blocked forever', () => {
+    expect(resolveGuardDecision(stale('deallocated'), NOW, TTL)).toBe('verify');
+    expect(resolveGuardDecision({ phase: 'deallocated', checkedAt: null }, NOW, TTL)).toBe('verify');
+    expect(resolveGuardDecision({ phase: 'stopped', checkedAt: 'not-a-date' }, NOW, TTL)).toBe('verify');
+  });
+
+  it('lets running phases through without paying for an az call', () => {
+    expect(resolveGuardDecision(fresh('running'), NOW, TTL)).toBe('running');
+    expect(resolveGuardDecision(stale('running'), NOW, TTL)).toBe('running');
+    expect(resolveGuardDecision(stale('starting'), NOW, TTL)).toBe('running');
+  });
+});
+
 describe('describePowerError', () => {
   it('recognises the stable authorization error code', () => {
     const info = describePowerError(
@@ -125,6 +155,22 @@ describe('describePowerError', () => {
       expect(info.authorizationFailed).toBe(false);
       expect(info.message).toContain('Azure CLI');
     }
+  });
+
+  it('classifies the structural probe failure explicitly instead of by the fallback', () => {
+    const info = describePowerError(AZ_NOT_FOUND_MESSAGE, PROFILE);
+    expect(info).toEqual({ message: AZ_NOT_FOUND_MESSAGE, authorizationFailed: false });
+  });
+
+  it('masks secrets regardless of letter case', () => {
+    const info = describePowerError(
+      `ERROR: cannot reach ${ID.toUpperCase()} in RG-DEMO via BASTION-DEMO`,
+      PROFILE,
+    );
+    expect(info.message).not.toContain(ID.toUpperCase());
+    expect(info.message).not.toContain('RG-DEMO');
+    expect(info.message).not.toContain('BASTION-DEMO');
+    expect(info.message).toContain('***');
   });
 
   it('reports a missing login', () => {
@@ -241,6 +287,7 @@ describe('VmPowerController', () => {
     expect(controller.snapshot()).toEqual({
       phase: 'unknown',
       operation: null,
+      draining: false,
       lastCompleted: null,
       checkedAt: null,
       lastError: null,
@@ -277,6 +324,7 @@ describe('VmPowerController', () => {
     expect(snapshot.phase).toBe('running');
     expect(snapshot.operation).toBeNull();
     expect(snapshot.lastCompleted).toEqual({
+      bootId: expect.any(String),
       seq: 1,
       action: 'start',
       executed: true,
@@ -405,11 +453,13 @@ describe('VmPowerController', () => {
     await settle(controller);
     await started;
     expect(controller.snapshot().lastCompleted?.seq).toBe(1);
+    const bootId = controller.snapshot().lastCompleted?.bootId ?? '';
+    expect(bootId).not.toBe('');
 
     const deallocated = controller.deallocate();
     await settle(controller);
     await deallocated;
-    expect(controller.snapshot().lastCompleted).toMatchObject({ seq: 2, action: 'deallocate' });
+    expect(controller.snapshot().lastCompleted).toMatchObject({ bootId, seq: 2, action: 'deallocate' });
   });
 
   it('restores the tunnels when deallocating fails while the VM is still running', async () => {
@@ -526,6 +576,7 @@ describe('VmPowerController', () => {
     expect(controller.snapshot()).toEqual({
       phase: 'unknown',
       operation: null,
+      draining: false,
       lastCompleted: null,
       checkedAt: null,
       lastError: null,
@@ -550,6 +601,70 @@ describe('VmPowerController', () => {
     gate.resolve(ok());
     await pending;
     expect(controller.snapshot().lastCompleted).toBeNull();
+  });
+
+  it('does not run the power command when the config changes while stopping the tunnels', async () => {
+    const beforeStopGate = deferred<void>();
+    const calls: string[][] = [];
+    const controller = new VmPowerController({
+      logger: new Logger({ mirrorToConsole: false }),
+      profile: () => PROFILE as BastionProfile,
+      beforeStop: () => beforeStopGate.promise,
+      afterRunning: async () => undefined,
+      runAz: async (args) => {
+        calls.push(args);
+        return args[1] === 'get-instance-view' ? instanceView('running') : ok();
+      },
+    });
+
+    void controller.deallocate();
+    await vi.waitFor(() => expect(calls.some((args) => args[1] === 'get-instance-view')).toBe(true));
+    controller.reset();
+    beforeStopGate.resolve();
+    await settle(controller);
+
+    // beforeStop 等待期间配置被重置：旧 VM 的电源命令绝不能再下发。
+    expect(calls.some((args) => args[1] === 'deallocate')).toBe(false);
+    expect(controller.snapshot().phase).toBe('unknown');
+    expect(controller.snapshot().lastCompleted).toBeNull();
+    expect(controller.isBusy()).toBe(false);
+  });
+
+  it('blocks a new operation until the abandoned az call finishes', async () => {
+    const powerGate = deferred<CommandResult>();
+    const { controller, calls } = harness((args) => {
+      if (args[1] === 'get-instance-view') return instanceView('running');
+      if (args[1] === 'deallocate') return powerGate.promise;
+      return ok();
+    });
+
+    void controller.deallocate();
+    await vi.waitFor(() => expect(calls.some((args) => args[1] === 'deallocate')).toBe(true));
+    controller.reset();
+
+    expect(controller.snapshot().operation).toBeNull();
+    expect(controller.isBusy()).toBe(true);
+    expect(await controller.readPhase()).toBeNull();
+    await expect(controller.start()).rejects.toThrow('收尾');
+
+    powerGate.resolve(ok());
+    await settle(controller);
+    expect(controller.isBusy()).toBe(false);
+    expect(controller.snapshot().lastCompleted).toBeNull();
+  });
+
+  it('distinguishes a read timeout from a power command timeout', async () => {
+    const { controller } = harness((args) => {
+      if (args[1] === 'get-instance-view') return Promise.reject(new Error('命令执行超时（30000ms）'));
+      return ok();
+    });
+
+    void controller.deallocate();
+    await settle(controller);
+
+    expect(controller.snapshot().lastError).toBe('读取电源状态超时，请稍后重试');
+    expect(controller.snapshot().phase).toBe('unknown');
+    expect(controller.snapshot().lastCompleted).toMatchObject({ ok: false, executed: false });
   });
 
   it('rejects a second power operation while one is running', async () => {
@@ -716,6 +831,7 @@ describe('App VM power wiring', () => {
     expect(app.snapshot().bastion.vm).toEqual({
       phase: 'unknown',
       operation: null,
+      draining: false,
       lastCompleted: null,
       checkedAt: null,
       lastError: null,
@@ -783,6 +899,7 @@ describe('App VM power wiring', () => {
     expect(app.snapshot().bastion.vm).toEqual({
       phase: 'unknown',
       operation: null,
+      draining: false,
       lastCompleted: null,
       checkedAt: null,
       lastError: null,
@@ -847,5 +964,94 @@ describe('App VM power wiring', () => {
     await autoStart();
     expect(ensure).toHaveBeenCalledTimes(1);
     await app.shutdown();
+  });
+
+  it('re-verifies a stale stopped phase instead of blocking forever', async () => {
+    const app = await createApp(true);
+    const ensure = vi.spyOn(app.bastion, 'ensure').mockResolvedValue(undefined);
+    let running = false;
+    stubAz(app, () => instanceView(running ? 'running' : 'deallocated'));
+
+    await expect(app.startBastionTunnel()).rejects.toThrow('VM 当前已关机');
+    expect(ensure).not.toHaveBeenCalled();
+
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60_000);
+    running = true;
+    try {
+      await app.startBastionTunnel();
+    } finally {
+      nowSpy.mockRestore();
+    }
+    expect(ensure).toHaveBeenCalledTimes(1);
+    await app.shutdown();
+  });
+
+  it('blocks a fresh stopped phase without spending another az read', async () => {
+    const app = await createApp(true);
+    let calls = 0;
+    vi.spyOn(
+      app.vmPower as unknown as { runAz: (args: string[], timeoutMs: number) => Promise<CommandResult> },
+      'runAz',
+    ).mockImplementation(async () => {
+      calls += 1;
+      return instanceView('deallocated');
+    });
+
+    await expect(app.startBastionTunnel()).rejects.toThrow('VM 当前已关机');
+    const afterFirst = calls;
+    expect(afterFirst).toBeGreaterThan(0);
+
+    await expect(app.startBastionTunnel()).rejects.toThrow('VM 当前已关机');
+    expect(calls).toBe(afterFirst);
+    await app.shutdown();
+  });
+
+  it('scrubs rdp session errors in the diagnostics export regardless of letter case', async () => {
+    const app = await createApp(true);
+    const base = app.snapshot();
+    vi.spyOn(app, 'snapshot').mockReturnValue({
+      ...base,
+      bastion: {
+        ...base.bastion,
+        rdpSessions: [
+          {
+            id: 'session-1',
+            localPort: 3390,
+            pid: null,
+            state: 'failed',
+            startedAt: '2026-12-08T00:00:00.000Z',
+            lastError: `tunnel lost for ${ID.toUpperCase()} via RG-DEMO and BASTION-DEMO`,
+          },
+        ],
+      },
+    });
+
+    const artifact = app.diagnosticsArtifact();
+
+    expect(artifact.body).not.toContain(ID.toUpperCase());
+    expect(artifact.body).not.toContain('RG-DEMO');
+    expect(artifact.body).not.toContain('BASTION-DEMO');
+    expect(artifact.body).toContain('***');
+    await app.shutdown();
+  });
+});
+
+describe('BastionManager restart guard', () => {
+  it('skips automatic reconnect while the VM is stopped', async () => {
+    const { BastionManager } = await import('../src/bastion/manager.js');
+    const manager = new BastionManager({
+      logger: new Logger({ mirrorToConsole: false }),
+      profile: () => FULL_PROFILE,
+      dataDir: () => os.tmpdir(),
+      readPowerPhase: async () => 'deallocated',
+    });
+
+    await (manager as unknown as { restartLoop: () => Promise<void> }).restartLoop();
+
+    const tunnel = manager.snapshot().tunnel;
+    expect(tunnel.phase).toBe('failed');
+    expect(tunnel.lastError).toContain('已停机');
+    expect(tunnel.lastError).toContain('已跳过自动重连');
+    expect(tunnel.restartAttempt).toBe(0);
   });
 });

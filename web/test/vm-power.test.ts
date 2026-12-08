@@ -3,16 +3,31 @@ import type { VmPowerCompleted } from '../src/types';
 import {
   ACCOUNT_MAX_LENGTH,
   buildSelfCheck,
+  parseCursor,
   resolveVerification,
   validateAccount,
+  type SeqCursor,
   type VerificationRecord,
 } from '../src/vmPower';
 
 const ID = '/subscriptions/example/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-a';
 const OTHER_ID = '/subscriptions/example/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-b';
+const BOOT = 'boot-1';
 
 function completed(overrides: Partial<VmPowerCompleted> = {}): VmPowerCompleted {
-  return { seq: 1, action: 'start', executed: true, ok: true, authorizationFailed: false, ...overrides };
+  return {
+    bootId: BOOT,
+    seq: 1,
+    action: 'start',
+    executed: true,
+    ok: true,
+    authorizationFailed: false,
+    ...overrides,
+  };
+}
+
+function cursor(seq: number, bootId = BOOT): SeqCursor {
+  return { bootId, seq };
 }
 
 describe('validateAccount', () => {
@@ -63,49 +78,78 @@ describe('buildSelfCheck', () => {
   });
 });
 
-describe('resolveVerification', () => {
-  const record: VerificationRecord = { targetResourceId: ID, start: true, deallocate: false };
-
-  it('ignores a completion it has already processed', () => {
-    expect(resolveVerification(record, ID, completed({ seq: 4 }), 4)).toBeNull();
-    expect(resolveVerification(record, ID, completed({ seq: 3 }), 4)).toBeNull();
-    expect(resolveVerification(record, ID, null, 0)).toBeNull();
+describe('parseCursor', () => {
+  it('reads a stored cursor', () => {
+    expect(parseCursor(JSON.stringify({ bootId: BOOT, seq: 3 }))).toEqual({ bootId: BOOT, seq: 3 });
   });
 
-  it('marks a successful executed operation as verified', () => {
-    const next = resolveVerification(record, ID, completed({ seq: 5, action: 'deallocate' }), 4);
-    expect(next?.record).toEqual({ targetResourceId: ID, start: true, deallocate: true });
-    expect(next?.processedSeq).toBe(5);
+  it('treats legacy plain numbers, invalid payloads and non-positive seqs as no cursor', () => {
+    expect(parseCursor('4')).toBeNull();
+    expect(parseCursor('not json')).toBeNull();
+    expect(parseCursor(JSON.stringify({ seq: 3 }))).toBeNull();
+    expect(parseCursor(JSON.stringify({ bootId: '', seq: 3 }))).toBeNull();
+    expect(parseCursor(JSON.stringify({ bootId: BOOT, seq: 0 }))).toBeNull();
+    expect(parseCursor(JSON.stringify({ bootId: BOOT, seq: 2.5 }))).toBeNull();
+    expect(parseCursor(null)).toBeNull();
+  });
+});
+
+describe('resolveVerification', () => {
+  const record: VerificationRecord = {
+    targetResourceId: ID,
+    start: true,
+    deallocate: false,
+    acked: true,
+  };
+
+  it('ignores a completion it has already processed', () => {
+    expect(resolveVerification(record, ID, completed({ seq: 4 }), cursor(4))).toBeNull();
+    expect(resolveVerification(record, ID, completed({ seq: 3 }), cursor(4))).toBeNull();
+    expect(resolveVerification(record, ID, null, cursor(0))).toBeNull();
+  });
+
+  it('marks a successful executed operation as verified and keeps the ack', () => {
+    const next = resolveVerification(record, ID, completed({ seq: 5, action: 'deallocate' }), cursor(4));
+    expect(next?.record).toEqual({ targetResourceId: ID, start: true, deallocate: true, acked: true });
+    expect(next?.cursor).toEqual({ bootId: BOOT, seq: 5 });
+  });
+
+  it('settles a completion from a restarted server even with a smaller seq', () => {
+    const next = resolveVerification(record, ID, completed({ bootId: 'boot-2', seq: 1 }), cursor(9));
+    expect(next?.cursor).toEqual({ bootId: 'boot-2', seq: 1 });
+    expect(next?.record.start).toBe(true);
   });
 
   it('does not verify a skipped operation', () => {
-    const next = resolveVerification(record, ID, completed({ seq: 5, action: 'deallocate', executed: false }), 4);
+    const next = resolveVerification(record, ID, completed({ seq: 5, action: 'deallocate', executed: false }), cursor(4));
     expect(next?.record.deallocate).toBe(false);
   });
 
   it('does not verify a failed operation', () => {
-    const next = resolveVerification(record, ID, completed({ seq: 5, action: 'deallocate', ok: false }), 4);
+    const next = resolveVerification(record, ID, completed({ seq: 5, action: 'deallocate', ok: false }), cursor(4));
     expect(next?.record.deallocate).toBe(false);
   });
 
-  it('clears the flag when the operation failed on authorization', () => {
+  it('clears the flag and the ack when the operation failed on authorization', () => {
     const next = resolveVerification(
       record,
       ID,
       completed({ seq: 6, action: 'start', ok: false, authorizationFailed: true }),
-      5,
+      cursor(5),
     );
     expect(next?.record.start).toBe(false);
     expect(next?.record.deallocate).toBe(false);
+    expect(next?.record.acked).toBe(false);
   });
 
-  it('drops the record when the configured VM changed', () => {
-    const next = resolveVerification(record, OTHER_ID, completed({ seq: 5, action: 'start' }), 4);
-    expect(next?.record).toEqual({ targetResourceId: OTHER_ID, start: true, deallocate: false });
+  it('drops the record and the ack when the configured VM changed', () => {
+    const next = resolveVerification(record, OTHER_ID, completed({ seq: 5, action: 'start' }), cursor(4));
+    expect(next?.record).toEqual({ targetResourceId: OTHER_ID, start: true, deallocate: false, acked: false });
   });
 
   it('starts from a clean record when nothing was stored', () => {
-    const next = resolveVerification(null, ID, completed({ seq: 1, action: 'start' }), 0);
-    expect(next?.record).toEqual({ targetResourceId: ID, start: true, deallocate: false });
+    const next = resolveVerification(null, ID, completed({ seq: 1, action: 'start' }), null);
+    expect(next?.record).toEqual({ targetResourceId: ID, start: true, deallocate: false, acked: false });
+    expect(next?.cursor).toEqual({ bootId: BOOT, seq: 1 });
   });
 });

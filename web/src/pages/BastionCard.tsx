@@ -14,7 +14,7 @@ import {
 import { Badge, Button, Card, ConfirmDialog, CopyButton, Drawer, Field, Toggle } from '../ui';
 import { useApp } from '../App';
 import type { TunnelPhase, VmPowerPhase } from '../types';
-import { ACCOUNT_MAX_LENGTH, buildSelfCheck, readAck, validateAccount, writeAck } from '../vmPower';
+import { ACCOUNT_MAX_LENGTH, buildSelfCheck, validateAccount } from '../vmPower';
 
 const TUNNEL_LABEL: Record<TunnelPhase, string> = {
   idle: '未启动',
@@ -176,7 +176,7 @@ function BastionFields({
 }
 
 export function BastionCard() {
-  const { snap, refresh, toast, vmPowerVerified } = useApp();
+  const { snap, refresh, toast, vmPowerVerified, vmPowerAcked, ackPowerNotice } = useApp();
   const profile = snap?.bastion.profile ?? null;
   const tunnel = snap?.bastion.tunnel;
   const rdpSessions = snap?.bastion.rdpSessions ?? [];
@@ -200,7 +200,7 @@ export function BastionCard() {
 
   const vm = snap?.bastion.vm ?? null;
   const vmPhase = vm?.phase ?? 'unknown';
-  const vmBusy = vm?.operation != null;
+  const vmBusy = vm?.operation != null || vm?.draining === true;
   const canStart = !vmBusy && (vmPhase === 'stopped' || vmPhase === 'deallocated' || vmPhase === 'unknown');
   const canDeallocate = !vmBusy && vmPhase === 'running';
 
@@ -209,12 +209,8 @@ export function BastionCard() {
   const selfCheck = buildSelfCheck(profile?.targetResourceId ?? null, accountText);
   const showSelfCheck = !vmPowerVerified || vm?.authorizationFailed === true;
 
-  const ackPowerNotice = () => {
-    writeAck();
-  };
-
   const requestStart = () => {
-    if (vmPowerVerified || readAck()) {
+    if (vmPowerVerified || vmPowerAcked) {
       void run('vm-start', () => api.startVm(), '已发起启动，VM 运行后自动恢复隧道');
       return;
     }
@@ -556,7 +552,13 @@ export function BastionCard() {
               </div>
               <Badge tone={VM_TONE[vmPhase]} dot>
                 {VM_LABEL[vmPhase]}
-                {vm?.operation === 'start' ? '（正在启动）' : vm?.operation === 'deallocate' ? '（正在释放）' : ''}
+                {vm?.operation === 'start'
+                  ? '（正在启动）'
+                  : vm?.operation === 'deallocate'
+                    ? '（正在释放）'
+                    : vm?.draining
+                      ? '（收尾中）'
+                      : ''}
               </Badge>
             </div>
 

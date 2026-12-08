@@ -279,7 +279,8 @@ export function CopyButton({
     return () => clearTimeout(timer);
   }, [copied]);
 
-  const accessibleLabel = copied ? `已复制 ${value}` : ariaLabel;
+  // 复制态不回显 value：命令里可能带真实资源 ID，悬停提示不能绕过界面的打码。
+  const accessibleLabel = copied ? '已复制' : (ariaLabel ?? label);
 
   return (
     <button

@@ -65,6 +65,8 @@ export type VmPowerPhase = 'unknown' | 'starting' | 'running' | 'stopping' | 'st
 export type VmPowerOperation = 'start' | 'deallocate';
 
 export interface VmPowerCompleted {
+  /** 产生这条结果的服务端进程标识；重启后序号从 1 重新计数，前端据此重置游标。 */
+  bootId: string;
   /** 每次电源操作结束递增；前端据此判断这条结果是否已经处理过。 */
   seq: number;
   action: VmPowerOperation;
@@ -78,6 +80,8 @@ export interface VmPowerSnapshot {
   phase: VmPowerPhase;
   /** 用户发起且仍在进行的电源操作；null 表示空闲。 */
   operation: VmPowerOperation | null;
+  /** 上一个操作被配置变更或退出打断后，等待其 az 调用真正结束的收尾状态；期间不接受新操作。 */
+  draining: boolean;
   /** 最近一次结束的电源操作结果；配置变更或重置后清空。 */
   lastCompleted: VmPowerCompleted | null;
   checkedAt: string | null;
