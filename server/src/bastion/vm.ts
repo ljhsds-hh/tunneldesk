@@ -8,6 +8,7 @@ import type {
 import type { Logger } from '../util/logger.js';
 import { runCommand, type CommandResult } from '../util/process.js';
 import { clampText, summarizeError, toSingleLine } from '../util/text.js';
+import { locateAzureCli } from './command.js';
 import { maskSecrets } from './mask.js';
 
 export type { VmPowerOperation, VmPowerPhase };
@@ -28,6 +29,8 @@ const AZ_NOT_LOGGED_IN = /az login|not logged in|未登录/i;
 const AUTHORIZATION_HINT =
   '当前 az 账号缺少该 VM 的电源操作权限（需要 Microsoft.Compute/virtualMachines/start/action 与 …/deallocate/action）。' +
   '请让管理员授予「虚拟机参与者」或「参与者」角色，或改用有权限的账号执行 az login。';
+
+export const AZ_NOT_FOUND_MESSAGE = '未找到 Azure CLI（az），请确认已安装且在 PATH 中';
 
 export interface PowerErrorInfo {
   message: string;
@@ -85,7 +88,7 @@ export function describePowerError(text: string, profile: ProfileSecrets): Power
   if (!masked) return { message: 'VM 电源操作失败', authorizationFailed: false };
   if (AUTHORIZATION_FAILED.test(masked)) return { message: AUTHORIZATION_HINT, authorizationFailed: true };
   if (AZ_NOT_FOUND.test(masked)) {
-    return { message: '未找到 Azure CLI（az），请确认已安装且在 PATH 中', authorizationFailed: false };
+    return { message: AZ_NOT_FOUND_MESSAGE, authorizationFailed: false };
   }
   if (AZ_NOT_LOGGED_IN.test(masked)) {
     return { message: 'Azure CLI 未登录或不可用，请先在命令行执行 az login', authorizationFailed: false };
@@ -100,8 +103,22 @@ export interface VmPowerControllerOptions {
   beforeStop: () => Promise<void>;
   /** VM 已运行时：恢复 50022 隧道。 */
   afterRunning: () => Promise<void>;
-  /** 注入以便单测；默认用 runCommand 执行 az。 */
+  /** 注入以便单测；默认用 createAzRunner()。 */
   runAz?: (args: string[], timeoutMs: number) => Promise<CommandResult>;
+}
+
+/**
+ * Probes for `az` before every call. A missing command is reported by the
+ * shell in the system language and code page, so its text cannot be classified
+ * reliably; the probe itself only reports success or failure.
+ */
+export function createAzRunner(
+  locate: () => Promise<boolean> = locateAzureCli,
+): (args: string[], timeoutMs: number) => Promise<CommandResult> {
+  return async (args, timeoutMs) => {
+    if (!(await locate())) throw new Error(AZ_NOT_FOUND_MESSAGE);
+    return runCommand('az', args, { shell: process.platform === 'win32', timeoutMs });
+  };
 }
 
 /**
@@ -119,10 +136,7 @@ export class VmPowerController extends EventEmitter {
 
   constructor(private readonly options: VmPowerControllerOptions) {
     super();
-    this.runAz =
-      options.runAz ??
-      ((args, timeoutMs) =>
-        runCommand('az', args, { shell: process.platform === 'win32', timeoutMs }));
+    this.runAz = options.runAz ?? createAzRunner();
   }
 
   snapshot(): VmPowerSnapshot {

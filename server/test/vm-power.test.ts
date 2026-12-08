@@ -7,9 +7,11 @@ import type { BastionProfile } from '../src/types.js';
 import { Logger } from '../src/util/logger.js';
 import type { CommandResult } from '../src/util/process.js';
 import {
+  AZ_NOT_FOUND_MESSAGE,
   VmPowerController,
   buildInstanceViewArgs,
   buildPowerArgs,
+  createAzRunner,
   describePowerError,
   isVmStopped,
   parsePowerState,
@@ -155,6 +157,28 @@ describe('describePowerError', () => {
   it('falls back to a generic message for empty output', () => {
     expect(describePowerError('', PROFILE).message).toBe('VM 电源操作失败');
     expect(describePowerError('   ', null).message).toBe('VM 电源操作失败');
+  });
+});
+
+describe('createAzRunner', () => {
+  it('refuses to run az when the CLI cannot be located', async () => {
+    const runner = createAzRunner(async () => false);
+    await expect(runner(['vm', 'start', '--ids', ID], 1000)).rejects.toThrow(AZ_NOT_FOUND_MESSAGE);
+  });
+
+  it('surfaces the actionable message instead of the localised shell text', async () => {
+    const controller = new VmPowerController({
+      logger: new Logger({ mirrorToConsole: false }),
+      profile: () => PROFILE as BastionProfile,
+      beforeStop: async () => undefined,
+      afterRunning: async () => undefined,
+      runAz: createAzRunner(async () => false),
+    });
+
+    const snapshot = await controller.refresh();
+    expect(snapshot.lastError).toBe(AZ_NOT_FOUND_MESSAGE);
+    expect(snapshot.phase).toBe('unknown');
+    expect(snapshot.authorizationFailed).toBe(false);
   });
 });
 

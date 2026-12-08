@@ -16,7 +16,7 @@ import { findFreePort, isPortFree } from '../util/net.js';
 import { killProcessTree, runCommand, runPowerShell } from '../util/process.js';
 import { Logger } from '../util/logger.js';
 import { clampText, summarizeError, toSingleLine } from '../util/text.js';
-import { BASTION_LOCAL_PORT, BASTION_RESOURCE_PORT, RDP_RESOURCE_PORT } from './command.js';
+import { BASTION_LOCAL_PORT, BASTION_RESOURCE_PORT, RDP_RESOURCE_PORT, locateAzureCli } from './command.js';
 import { buildRdpFile, writeRdpFile } from './rdp.js';
 import { maskSecrets } from './mask.js';
 import { AzTunnel, type TunnelExitInfo } from './tunnel.js';
@@ -442,7 +442,7 @@ export class BastionManager extends EventEmitter {
   }
 
   private async checkAzureCli(profile: BastionProfile): Promise<void> {
-    if (!(await this.locateAzureCli())) {
+    if (!(await locateAzureCli())) {
       throw new Error('未找到 Azure CLI（az），请确认已安装且在 PATH 中');
     }
     let result;
@@ -460,19 +460,6 @@ export class BastionManager extends EventEmitter {
       throw new Error('未找到 Azure CLI（az），请确认已安装且在 PATH 中');
     }
     throw new Error('Azure CLI 未登录或不可用，请先在命令行执行 az login');
-  }
-
-  /** 不解析本地化错误文本：直接让 where/which 判断 az 是否存在。 */
-  private async locateAzureCli(): Promise<boolean> {
-    try {
-      const result =
-        process.platform === 'win32'
-          ? await runCommand('where.exe', ['az'], { timeoutMs: 10000 })
-          : await runCommand('which', ['az'], { timeoutMs: 10000 });
-      return result.code === 0;
-    } catch {
-      return false;
-    }
   }
 
   private makeTunnel(profile: BastionProfile, localPort: number, resourcePort: number, label: string): AzTunnel {
