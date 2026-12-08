@@ -11,9 +11,9 @@ import {
   IconShield,
   IconTrash,
 } from '../icons';
-import { Badge, Button, Card, ConfirmDialog, Drawer, Field, Toggle } from '../ui';
+import { Badge, Button, Card, ConfirmDialog, CopyButton, Drawer, Field, Toggle } from '../ui';
 import { useApp } from '../App';
-import type { TunnelPhase } from '../types';
+import type { TunnelPhase, VmPowerPhase } from '../types';
 
 const TUNNEL_LABEL: Record<TunnelPhase, string> = {
   idle: '未启动',
@@ -30,6 +30,45 @@ const TUNNEL_TONE: Record<TunnelPhase, 'neutral' | 'ok' | 'warn' | 'danger'> = {
   restarting: 'warn',
   failed: 'danger',
 };
+
+const VM_LABEL: Record<VmPowerPhase, string> = {
+  unknown: '未知',
+  starting: '启动中',
+  running: '运行中',
+  stopping: '停止中',
+  stopped: '已停止（仍计费）',
+  deallocated: '已释放',
+};
+
+const VM_TONE: Record<VmPowerPhase, 'neutral' | 'ok' | 'warn' | 'danger'> = {
+  unknown: 'neutral',
+  starting: 'warn',
+  running: 'ok',
+  stopping: 'warn',
+  stopped: 'neutral',
+  deallocated: 'neutral',
+};
+
+const VM_POWER_ACK = 'tunneldesk-vm-power-ack';
+
+const SELF_CHECK: Array<{ title: string; command: (id: string) => string; criteria: string }> = [
+  {
+    title: '确认当前 az 账号',
+    command: () => 'az account show --query user.name -o tsv',
+    criteria: '输出的就是当前 az login 的账号；多账号时先确认是哪一个。',
+  },
+  {
+    title: '查看该账号在这台 VM 上的角色',
+    command: (id) => `az role assignment list --assignee <上一步输出的账号> --scope ${id} -o table`,
+    criteria: '出现 Contributor / Owner / Virtual Machine Contributor 即具备；只有 Reader 则不具备。',
+  },
+  {
+    title: '读取电源状态（零风险）',
+    command: (id) =>
+      `az vm get-instance-view --ids ${id} --query "instanceView.statuses[?starts_with(code,'PowerState/')].code" -o tsv`,
+    criteria: '能输出 PowerState/running 说明读权限正常。',
+  },
+];
 
 function maskText(value: string): string {
   if (!value) return '未填写';
@@ -169,10 +208,69 @@ export function BastionCard() {
   const [reveal, setReveal] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [confirmSave, setConfirmSave] = useState(false);
-  const [busy, setBusy] = useState<'start' | 'stop' | 'rdp' | 'kill' | 'reset' | 'toggle' | null>(null);
+  const [confirmDeallocate, setConfirmDeallocate] = useState(false);
+  const [noticeOpen, setNoticeOpen] = useState(false);
+  const [busy, setBusy] = useState<
+    'start' | 'stop' | 'rdp' | 'kill' | 'reset' | 'toggle' | 'vm-start' | 'vm-deallocate' | 'vm-refresh' | null
+  >(null);
 
   const phase = tunnel?.phase ?? 'idle';
   const ready = phase === 'ready';
+
+  const vm = snap?.bastion.vm ?? null;
+  const vmPhase = vm?.phase ?? 'unknown';
+  const vmBusy = vm?.operation != null;
+  const canStart = !vmBusy && (vmPhase === 'stopped' || vmPhase === 'deallocated' || vmPhase === 'unknown');
+  const canDeallocate = !vmBusy && vmPhase === 'running';
+  const idText = reveal ? (profile?.targetResourceId ?? '<VM 资源 ID>') : '<VM 资源 ID>';
+
+  const ackPowerNotice = () => {
+    try {
+      localStorage.setItem(VM_POWER_ACK, '1');
+    } catch {
+      /* 隐私模式下可能不可写，下次仍会提示 */
+    }
+  };
+
+  const runPower = async (action: 'start' | 'deallocate') => {
+    setBusy(action === 'start' ? 'vm-start' : 'vm-deallocate');
+    try {
+      if (action === 'start') await api.startVm();
+      else await api.deallocateVm();
+      toast(action === 'start' ? '已发起启动，VM 运行后自动恢复隧道' : '已发起关闭并释放', 'ok');
+      await refresh();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const refreshVm = async () => {
+    setBusy('vm-refresh');
+    try {
+      await api.refreshVmPower();
+      await refresh();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const requestStart = () => {
+    let acked = false;
+    try {
+      acked = localStorage.getItem(VM_POWER_ACK) === '1';
+    } catch {
+      acked = false;
+    }
+    if (acked) {
+      void runPower('start');
+      return;
+    }
+    setNoticeOpen(true);
+  };
 
   const openEdit = () => {
     if (!profile) {
@@ -500,6 +598,98 @@ export function BastionCard() {
               <pre>{tunnel?.diagnostics.length ? tunnel.diagnostics.join('\n') : '暂无输出'}</pre>
             </details>
           </div>
+
+          <div className="tunnel-box">
+            <div className="tunnel-box__head">
+              <div>
+                <strong>VM 电源</strong>
+                <span className="mono muted small">等同 Azure 门户的「启动 / 停止」</span>
+              </div>
+              <Badge tone={VM_TONE[vmPhase]} dot>
+                {VM_LABEL[vmPhase]}
+                {vm?.operation === 'start' ? '（正在启动）' : vm?.operation === 'deallocate' ? '（正在释放）' : ''}
+              </Badge>
+            </div>
+
+            {vm?.lastError ? (
+              <div className="callout callout--warn">
+                <IconShield size={15} />
+                <div>
+                  <p>{vm.lastError}</p>
+                  {vm.authorizationFailed ? (
+                    <p className="muted small">
+                      可按下方「权限自检说明」确认当前 az 账号的角色，或换有权限的账号执行 az login 后重试。
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            <div className="tunnel-box__actions">
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<IconBolt size={14} />}
+                loading={busy === 'vm-start'}
+                disabled={!canStart || busy !== null}
+                onClick={requestStart}
+              >
+                启动 VM
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                icon={<IconPower size={14} />}
+                loading={busy === 'vm-deallocate'}
+                disabled={!canDeallocate || busy !== null}
+                onClick={() => setConfirmDeallocate(true)}
+              >
+                关闭并释放
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                icon={<IconRefresh size={14} />}
+                loading={busy === 'vm-refresh'}
+                disabled={vmBusy || busy !== null}
+                onClick={() => void refreshVm()}
+              >
+                刷新状态
+              </Button>
+            </div>
+
+            <p className="muted small">
+              {vm?.checkedAt ? `上次检查：${formatRelative(vm.checkedAt)}` : '尚未读取电源状态，点「刷新状态」获取。'}
+              {' · '}「关闭并释放」会释放计算资源并停止计算计费，磁盘仍计费；本机会断开 SSH、停止 50022 隧道并关闭全部远程桌面。
+            </p>
+
+            <details className="diag">
+              <summary>
+                <IconShield size={13} /> 权限自检说明
+              </summary>
+              <ol className="vm-power__steps">
+                {SELF_CHECK.map((step) => (
+                  <li key={step.title}>
+                    <strong className="small">{step.title}</strong>
+                    <code className="mono">{step.command(idText)}</code>
+                    <CopyButton
+                      value={step.command(idText)}
+                      label="复制"
+                      ariaLabel={`复制命令：${step.title}`}
+                      onError={() => toast('复制失败，请手动选择文本', 'error')}
+                    />
+                    <span className="muted small">{step.criteria}</span>
+                  </li>
+                ))}
+              </ol>
+              <p className="muted small">
+                {reveal
+                  ? '命令中的 VM 资源 ID 已填入上方的真实值。'
+                  : '命令里的 <VM 资源 ID> 需替换为真实值：点右上角「显示」后可查看。'}
+                {' '}最直接的验证是直接点「启动 VM」：权限不足会立刻失败，VM 不会有任何变化。
+              </p>
+            </details>
+          </div>
         </>
       )}
 
@@ -549,6 +739,41 @@ export function BastionCard() {
         busy={busy === 'reset'}
         onCancel={() => setConfirmReset(false)}
         onConfirm={() => void reset()}
+      />
+
+      <ConfirmDialog
+        open={noticeOpen}
+        title="首次使用 VM 电源控制"
+        description={
+          <>
+            启动 / 关闭 VM 需要当前 <code>az login</code> 账号在这台 VM 上具备
+            Microsoft.Compute/virtualMachines/start/action 与 …/deallocate/action 权限（虚拟机参与者、参与者或所有者角色）。
+            权限不足时命令会立刻失败，VM 不会有任何变化。程序不会自动探测权限，可展开「权限自检说明」自行确认。
+          </>
+        }
+        confirmText="我已了解，继续"
+        confirmVariant="primary"
+        busy={busy === 'vm-start'}
+        onCancel={() => setNoticeOpen(false)}
+        onConfirm={() => {
+          ackPowerNotice();
+          setNoticeOpen(false);
+          void runPower('start');
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmDeallocate}
+        title="关闭并释放这台 VM？"
+        description={`等同 Azure 门户的「停止」：计算资源释放、停止计算计费，磁盘继续计费。本机会立即断开 SSH、停止 50022 隧道并关闭全部远程桌面；本机端口映射监听保持绑定，连接会被拒绝。VM：${maskText(profile?.targetResourceId ?? '')}`}
+        confirmText="关闭并释放"
+        busy={busy === 'vm-deallocate'}
+        onCancel={() => setConfirmDeallocate(false)}
+        onConfirm={() => {
+          ackPowerNotice();
+          setConfirmDeallocate(false);
+          void runPower('deallocate');
+        }}
       />
     </Card>
   );

@@ -62,10 +62,23 @@ export interface RdpSessionInfo {
   lastError: string | null;
 }
 
+export type VmPowerPhase = 'unknown' | 'starting' | 'running' | 'stopping' | 'stopped' | 'deallocated';
+
+export type VmPowerOperation = 'start' | 'deallocate';
+
+export interface VmPowerSnapshot {
+  phase: VmPowerPhase;
+  operation: VmPowerOperation | null;
+  checkedAt: string | null;
+  lastError: string | null;
+  authorizationFailed: boolean;
+}
+
 export interface BastionSnapshot {
   profile: BastionPublicProfile | null;
   tunnel: BastionTunnelState;
   rdpSessions: RdpSessionInfo[];
+  vm: VmPowerSnapshot;
 }
 
 export interface MappingRuntime {

@@ -3453,6 +3453,32 @@ code,
   padding-top: 10px;
 }
 
+.vm-power__steps {
+  margin: 10px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 12px;
+}
+
+.vm-power__steps li {
+  display: grid;
+  gap: 4px;
+  justify-items: start;
+}
+
+.vm-power__steps code {
+  display: block;
+  max-width: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .diag summary {
   display: flex;
   align-items: center;

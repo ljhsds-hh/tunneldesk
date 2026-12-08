@@ -351,6 +351,7 @@ export function ConfirmDialog({
   title,
   description,
   confirmText = '确认删除',
+  confirmVariant = 'danger',
   onCancel,
   onConfirm,
   busy,
@@ -359,6 +360,7 @@ export function ConfirmDialog({
   title: string;
   description: ReactNode;
   confirmText?: string;
+  confirmVariant?: 'danger' | 'primary';
   onCancel: () => void;
   onConfirm: () => void;
   busy?: boolean;
@@ -373,7 +375,7 @@ export function ConfirmDialog({
           <Button variant="ghost" onClick={onCancel}>
             取消
           </Button>
-          <Button variant="danger" loading={busy} onClick={onConfirm}>
+          <Button variant={confirmVariant} loading={busy} onClick={onConfirm}>
             {confirmText}
           </Button>
         </div>

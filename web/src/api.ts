@@ -1,4 +1,4 @@
-import type { AppSnapshot, LogEntry, ProxyLog } from './types';
+import type { AppSnapshot, LogEntry, ProxyLog, VmPowerSnapshot } from './types';
 
 async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const response = await fetch(path, {
@@ -58,6 +58,10 @@ export const api = {
   stopBastionTunnel: () => request<{ ok: boolean }>('/api/bastion/tunnel/stop', 'POST'),
   killBastionPortOwner: () => request<{ ok: boolean }>('/api/bastion/tunnel/kill-owner', 'POST'),
   openRdp: () => request<{ id: string; localPort: number }>('/api/bastion/rdp', 'POST'),
+
+  refreshVmPower: () => request<{ vm: VmPowerSnapshot }>('/api/bastion/vm/refresh', 'POST'),
+  startVm: () => request<{ ok: boolean }>('/api/bastion/vm/start', 'POST'),
+  deallocateVm: () => request<{ ok: boolean }>('/api/bastion/vm/deallocate', 'POST'),
 
   createMapping: (input: Record<string, unknown>) =>
     request<{ mapping: unknown }>('/api/mappings', 'POST', input),
