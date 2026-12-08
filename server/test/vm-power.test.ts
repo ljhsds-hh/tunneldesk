@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import type { BastionProfile } from '../src/types.js';
+import { Logger } from '../src/util/logger.js';
+import type { CommandResult } from '../src/util/process.js';
 import {
+  VmPowerController,
   buildInstanceViewArgs,
   buildPowerArgs,
   describePowerError,
@@ -147,5 +151,271 @@ describe('describePowerError', () => {
   it('falls back to a generic message for empty output', () => {
     expect(describePowerError('', PROFILE).message).toBe('VM 电源操作失败');
     expect(describePowerError('   ', null).message).toBe('VM 电源操作失败');
+  });
+});
+
+function ok(stdout = ''): CommandResult {
+  return { code: 0, stdout, stderr: '' };
+}
+
+function failed(stderr: string): CommandResult {
+  return { code: 1, stdout: '', stderr };
+}
+
+function instanceView(phase: string): CommandResult {
+  return ok(JSON.stringify(['ProvisioningState/succeeded', `PowerState/${phase}`]));
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((next) => {
+    resolve = next;
+  });
+  return { promise, resolve };
+}
+
+function harness(respond: (args: string[]) => CommandResult | Promise<CommandResult>, configured = true) {
+  const calls: string[][] = [];
+  const order: string[] = [];
+  const controller = new VmPowerController({
+    logger: new Logger({ mirrorToConsole: false }),
+    profile: () => (configured ? (PROFILE as BastionProfile) : null),
+    beforeStop: async () => {
+      order.push('beforeStop');
+    },
+    afterRunning: async () => {
+      order.push('afterRunning');
+    },
+    runAz: async (args) => {
+      calls.push(args);
+      order.push(args[1] ?? '');
+      return respond(args);
+    },
+  });
+  return { controller, calls, order };
+}
+
+function settle(controller: VmPowerController): Promise<void> {
+  if (!controller.isBusy()) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onChange = () => {
+      if (controller.isBusy()) return;
+      controller.off('change', onChange);
+      resolve();
+    };
+    controller.on('change', onChange);
+  });
+}
+
+describe('VmPowerController', () => {
+  it('starts from an empty snapshot', () => {
+    const { controller } = harness(() => ok());
+    expect(controller.snapshot()).toEqual({
+      phase: 'unknown',
+      operation: null,
+      checkedAt: null,
+      lastError: null,
+      authorizationFailed: false,
+    });
+  });
+
+  it('requires a bastion profile', async () => {
+    const { controller, calls } = harness(() => ok(), false);
+    await expect(controller.start()).rejects.toThrow('尚未配置 Azure Bastion');
+    await expect(controller.deallocate()).rejects.toThrow('尚未配置 Azure Bastion');
+    await expect(controller.refresh()).rejects.toThrow('尚未配置 Azure Bastion');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('starts a deallocated VM and restores the tunnel', async () => {
+    let phase = 'deallocated';
+    const { controller, calls, order } = harness((args) => {
+      if (args[1] === 'get-instance-view') return instanceView(phase);
+      if (args[1] === 'start') {
+        phase = 'running';
+        return ok();
+      }
+      return ok();
+    });
+
+    const pending = controller.start();
+    await settle(controller);
+    await pending;
+
+    expect(calls).toContainEqual(['vm', 'start', '--ids', ID]);
+    expect(order).toContain('afterRunning');
+    const snapshot = controller.snapshot();
+    expect(snapshot.phase).toBe('running');
+    expect(snapshot.operation).toBeNull();
+    expect(snapshot.lastError).toBeNull();
+    expect(snapshot.checkedAt).not.toBeNull();
+  });
+
+  it('skips az vm start when the VM is already running', async () => {
+    const { controller, calls, order } = harness((args) =>
+      args[1] === 'get-instance-view' ? instanceView('running') : ok(),
+    );
+
+    const pending = controller.start();
+    await settle(controller);
+    await pending;
+
+    expect(calls.some((args) => args[1] === 'start')).toBe(false);
+    expect(order).toContain('afterRunning');
+    expect(controller.snapshot().phase).toBe('running');
+  });
+
+  it('reports a start that does not end up running', async () => {
+    const { controller, order } = harness((args) =>
+      args[1] === 'get-instance-view' ? instanceView('starting') : ok(),
+    );
+
+    const pending = controller.start();
+    await settle(controller);
+    await pending;
+
+    const snapshot = controller.snapshot();
+    expect(snapshot.lastError).toContain('启动后 VM 状态为');
+    expect(snapshot.operation).toBeNull();
+    expect(snapshot.phase).toBe('starting');
+    expect(order).not.toContain('afterRunning');
+  });
+
+  it('keeps the previous phase and flags an authorization failure', async () => {
+    const { controller } = harness((args) => {
+      if (args[1] === 'get-instance-view') return instanceView('deallocated');
+      return failed("ERROR: (AuthorizationFailed) The client does not have authorization to perform action 'Microsoft.Compute/virtualMachines/start/action'.");
+    });
+
+    const pending = controller.start();
+    await settle(controller);
+    await pending;
+
+    const snapshot = controller.snapshot();
+    expect(snapshot.authorizationFailed).toBe(true);
+    expect(snapshot.lastError).toContain('Microsoft.Compute/virtualMachines');
+    expect(snapshot.phase).toBe('deallocated');
+    expect(snapshot.operation).toBeNull();
+  });
+
+  it('stops the tunnels before deallocating the VM', async () => {
+    let phase = 'running';
+    const { controller, calls, order } = harness((args) => {
+      if (args[1] === 'get-instance-view') return instanceView(phase);
+      if (args[1] === 'deallocate') {
+        phase = 'deallocated';
+        return ok();
+      }
+      return ok();
+    });
+
+    const pending = controller.deallocate();
+    await settle(controller);
+    await pending;
+
+    expect(order.indexOf('beforeStop')).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf('beforeStop')).toBeLessThan(order.indexOf('deallocate'));
+    expect(calls).toContainEqual(['vm', 'deallocate', '--ids', ID]);
+    expect(controller.snapshot().phase).toBe('deallocated');
+    expect(controller.snapshot().operation).toBeNull();
+  });
+
+  it('skips az vm deallocate when the VM is already deallocated', async () => {
+    const { controller, calls, order } = harness((args) =>
+      args[1] === 'get-instance-view' ? instanceView('deallocated') : ok(),
+    );
+
+    const pending = controller.deallocate();
+    await settle(controller);
+    await pending;
+
+    expect(order).toContain('beforeStop');
+    expect(calls.some((args) => args[1] === 'deallocate')).toBe(false);
+    expect(controller.snapshot().phase).toBe('deallocated');
+  });
+
+  it('flags an authorization failure when deallocating', async () => {
+    const { controller } = harness((args) => {
+      if (args[1] === 'get-instance-view') return instanceView('running');
+      return failed('ERROR: (AuthorizationFailed) 客户端没有权限');
+    });
+
+    const pending = controller.deallocate();
+    await settle(controller);
+    await pending;
+
+    expect(controller.snapshot().authorizationFailed).toBe(true);
+    expect(controller.snapshot().operation).toBeNull();
+    expect(controller.snapshot().phase).toBe('running');
+  });
+
+  it('rejects a second power operation while one is running', async () => {
+    const gate = deferred<CommandResult>();
+    let phase = 'deallocated';
+    const { controller, calls } = harness((args) => {
+      if (args[1] === 'get-instance-view') return instanceView(phase);
+      if (args[1] === 'start') return gate.promise;
+      return ok();
+    });
+
+    const pending = controller.start();
+    await expect(controller.start()).rejects.toThrow('已有电源操作正在进行');
+    await expect(controller.deallocate()).rejects.toThrow('已有电源操作正在进行');
+
+    const before = calls.length;
+    const snapshot = await controller.refresh();
+    expect(calls).toHaveLength(before);
+    expect(snapshot.operation).toBe('start');
+
+    phase = 'running';
+    gate.resolve(ok());
+    await settle(controller);
+    await pending;
+    expect(controller.snapshot().operation).toBeNull();
+  });
+
+  it('records a failed refresh without losing the last known phase', async () => {
+    let broken = false;
+    const { controller } = harness((args) => {
+      if (broken) return failed("Please run 'az login' to setup account.");
+      return args[1] === 'get-instance-view' ? instanceView('running') : ok();
+    });
+
+    await controller.refresh();
+    expect(controller.snapshot().phase).toBe('running');
+
+    broken = true;
+    const snapshot = await controller.refresh();
+    expect(snapshot.phase).toBe('running');
+    expect(snapshot.lastError).toContain('az login');
+    expect(snapshot.authorizationFailed).toBe(false);
+  });
+
+  it('keeps the power state when restoring the tunnel fails', async () => {
+    let phase = 'deallocated';
+    const calls: string[][] = [];
+    const controller = new VmPowerController({
+      logger: new Logger({ mirrorToConsole: false }),
+      profile: () => PROFILE as BastionProfile,
+      beforeStop: async () => undefined,
+      afterRunning: async () => {
+        throw new Error('等待本地端口 50022 就绪超时');
+      },
+      runAz: async (args) => {
+        calls.push(args);
+        if (args[1] === 'get-instance-view') return instanceView(phase);
+        phase = 'running';
+        return ok();
+      },
+    });
+
+    const pending = controller.start();
+    await settle(controller);
+    await pending;
+
+    const snapshot = controller.snapshot();
+    expect(snapshot.phase).toBe('running');
+    expect(snapshot.operation).toBeNull();
+    expect(snapshot.lastError).toBeNull();
   });
 });

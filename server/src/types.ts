@@ -59,6 +59,21 @@ export interface BastionPublicProfile {
 
 export type TunnelPhase = 'idle' | 'starting' | 'ready' | 'restarting' | 'failed';
 
+/** ARM 控制面电源相位；`unknown` 表示尚未读取或无法解析。 */
+export type VmPowerPhase = 'unknown' | 'starting' | 'running' | 'stopping' | 'stopped' | 'deallocated';
+
+export type VmPowerOperation = 'start' | 'deallocate';
+
+export interface VmPowerSnapshot {
+  phase: VmPowerPhase;
+  /** 用户发起且仍在进行的电源操作；null 表示空闲。 */
+  operation: VmPowerOperation | null;
+  checkedAt: string | null;
+  lastError: string | null;
+  /** 最近一次失败是权限不足；界面据此给出可操作提示。 */
+  authorizationFailed: boolean;
+}
+
 export interface PortOwnerInfo {
   pid: number;
   name: string;
