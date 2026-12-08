@@ -241,6 +241,7 @@ describe('VmPowerController', () => {
     expect(controller.snapshot()).toEqual({
       phase: 'unknown',
       operation: null,
+      lastExecuted: null,
       checkedAt: null,
       lastError: null,
       authorizationFailed: false,
@@ -275,8 +276,22 @@ describe('VmPowerController', () => {
     const snapshot = controller.snapshot();
     expect(snapshot.phase).toBe('running');
     expect(snapshot.operation).toBeNull();
+    expect(snapshot.lastExecuted).toBe('start');
     expect(snapshot.lastError).toBeNull();
     expect(snapshot.checkedAt).not.toBeNull();
+  });
+
+  it('does not claim an executed command when the VM was already running', async () => {
+    const { controller, calls } = harness((args) =>
+      args[1] === 'get-instance-view' ? instanceView('running') : ok(),
+    );
+
+    const pending = controller.start();
+    await settle(controller);
+    await pending;
+
+    expect(calls.some((args) => args[1] === 'start')).toBe(false);
+    expect(controller.snapshot().lastExecuted).toBeNull();
   });
 
   it('skips az vm start when the VM is already running', async () => {
@@ -346,6 +361,41 @@ describe('VmPowerController', () => {
     expect(calls).toContainEqual(['vm', 'deallocate', '--ids', ID]);
     expect(controller.snapshot().phase).toBe('deallocated');
     expect(controller.snapshot().operation).toBeNull();
+    expect(controller.snapshot().lastExecuted).toBe('deallocate');
+  });
+
+  it('does not claim an executed command when the VM was already deallocated', async () => {
+    const { controller } = harness((args) =>
+      args[1] === 'get-instance-view' ? instanceView('deallocated') : ok(),
+    );
+
+    const pending = controller.deallocate();
+    await settle(controller);
+    await pending;
+
+    expect(controller.snapshot().lastExecuted).toBeNull();
+  });
+
+  it('forgets the previous executed command when a new operation starts', async () => {
+    let phase = 'deallocated';
+    const { controller } = harness((args) => {
+      if (args[1] === 'get-instance-view') return instanceView(phase);
+      if (args[1] === 'start') {
+        phase = 'running';
+        return ok();
+      }
+      return ok();
+    });
+
+    const started = controller.start();
+    await settle(controller);
+    await started;
+    expect(controller.snapshot().lastExecuted).toBe('start');
+
+    const deallocated = controller.deallocate();
+    await settle(controller);
+    await deallocated;
+    expect(controller.snapshot().lastExecuted).toBe('deallocate');
   });
 
   it('skips az vm deallocate when the VM is already deallocated', async () => {
@@ -541,6 +591,7 @@ describe('App VM power wiring', () => {
     expect(app.snapshot().bastion.vm).toEqual({
       phase: 'unknown',
       operation: null,
+      lastExecuted: null,
       checkedAt: null,
       lastError: null,
       authorizationFailed: false,

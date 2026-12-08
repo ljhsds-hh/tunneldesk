@@ -68,6 +68,11 @@ export interface VmPowerSnapshot {
   phase: VmPowerPhase;
   /** 用户发起且仍在进行的电源操作；null 表示空闲。 */
   operation: VmPowerOperation | null;
+  /**
+   * 最近一次操作真正执行过的 az 电源命令；VM 已处于目标状态而被跳过时保持 null。
+   * 前端据此判断「这台机器确实做过开关机」，避免把空操作当成权限验证。
+   */
+  lastExecuted: VmPowerOperation | null;
   checkedAt: string | null;
   lastError: string | null;
   /** 最近一次失败是权限不足；界面据此给出可操作提示。 */

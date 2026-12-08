@@ -3460,6 +3460,10 @@ code,
   gap: 12px;
 }
 
+.vm-power__account {
+  margin-top: 10px;
+}
+
 .vm-power__steps li {
   display: grid;
   gap: 4px;

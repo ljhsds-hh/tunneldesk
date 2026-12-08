@@ -126,6 +126,7 @@ export function createAzRunner(
 export class VmPowerController extends EventEmitter {
   private phase: VmPowerPhase = 'unknown';
   private operation: VmPowerOperation | null = null;
+  private lastExecuted: VmPowerOperation | null = null;
   private checkedAt: string | null = null;
   private lastError: string | null = null;
   private authorizationFailed = false;
@@ -141,6 +142,7 @@ export class VmPowerController extends EventEmitter {
     return {
       phase: this.phase,
       operation: this.operation,
+      lastExecuted: this.lastExecuted,
       checkedAt: this.checkedAt,
       lastError: this.lastError,
       authorizationFailed: this.authorizationFailed,
@@ -204,6 +206,7 @@ export class VmPowerController extends EventEmitter {
     const profile = this.requireProfile();
     if (this.operation) throw new Error('已有电源操作正在进行');
     this.operation = operation;
+    this.lastExecuted = null;
     this.clearError();
     this.emit('change');
     return profile.targetResourceId;
@@ -263,6 +266,7 @@ export class VmPowerController extends EventEmitter {
         this.emit('change');
         this.options.logger.info('vm', '正在启动 VM');
         await this.runPower('start', resourceId);
+        this.lastExecuted = 'start';
         lastRead = await this.readState(resourceId);
         optimistic = false;
         if (lastRead !== 'running') {
@@ -296,6 +300,7 @@ export class VmPowerController extends EventEmitter {
       this.emit('change');
       this.options.logger.info('vm', '正在关闭并释放 VM');
       await this.runPower('deallocate', resourceId);
+      this.lastExecuted = 'deallocate';
       lastRead = await this.readState(resourceId);
       optimistic = false;
       if (lastRead !== 'deallocated' && lastRead !== 'stopped') {

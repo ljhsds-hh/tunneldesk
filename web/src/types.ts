@@ -69,6 +69,8 @@ export type VmPowerOperation = 'start' | 'deallocate';
 export interface VmPowerSnapshot {
   phase: VmPowerPhase;
   operation: VmPowerOperation | null;
+  /** 最近一次操作真正执行过的 az 电源命令；被跳过时为 null。 */
+  lastExecuted: VmPowerOperation | null;
   checkedAt: string | null;
   lastError: string | null;
   authorizationFailed: boolean;
