@@ -770,7 +770,6 @@ export function BastionCard() {
         busy={busy === 'vm-deallocate'}
         onCancel={() => setConfirmDeallocate(false)}
         onConfirm={() => {
-          ackPowerNotice();
           setConfirmDeallocate(false);
           void runPower('deallocate');
         }}

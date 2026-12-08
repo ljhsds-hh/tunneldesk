@@ -43,7 +43,7 @@ import { BASTION_LOCAL_PORT } from './bastion/command.js';
 import { encryptPassword } from './bastion/dpapi.js';
 import { cleanRdpDir } from './bastion/rdp.js';
 import { validateBastionInput } from './bastion/validate.js';
-import { VmPowerController, isVmStopped } from './bastion/vm.js';
+import { VmPowerController, isVmStoppedOrStopping } from './bastion/vm.js';
 import { buildDiagnosticsReport } from './util/diagnostics.js';
 import { APP_VERSION } from './version.js';
 
@@ -188,7 +188,6 @@ export class App extends EventEmitter {
         });
       } else {
         this.logger.info('bastion', '自动启动已关闭，请先手动启动 50022 隧道');
-        void this.readVmPowerSafe();
       }
     } else if (host && config.settings.reconnect) {
       this.logger.info('app', `正在连接 ${host.name} (${host.host}:${host.port})`);
@@ -859,16 +858,26 @@ export class App extends EventEmitter {
   private async readVmPowerSafe(): Promise<VmPowerPhase | null> {
     if (!this.store.get().bastion) return null;
     try {
-      return (await this.vmPower.refresh()).phase;
+      const phase = await this.vmPower.readPhase();
+      if (phase === null) {
+        this.logger.warn('vm', '读取 VM 电源状态失败，保持现有行为');
+      }
+      return phase;
     } catch (error) {
       this.logger.warn('vm', `读取 VM 电源状态失败：${summarizeError(error, 200)}`);
       return null;
     }
   }
 
+  /**
+   * Blocks tunnel-dependent actions when the VM is known to be stopped. The
+   * cached phase is used first so ordinary connects do not pay for an extra
+   * `az` call; a fresh read only happens while the phase is still unknown.
+   */
   private async assertVmRunning(): Promise<void> {
-    const phase = await this.readVmPowerSafe();
-    if (phase && isVmStopped(phase)) {
+    const cached = this.vmPower.snapshot().phase;
+    const phase = cached === 'unknown' ? await this.readVmPowerSafe() : cached;
+    if (phase && isVmStoppedOrStopping(phase)) {
       throw new AppError('VM 当前已关机，请先在「连接管理 → Azure Bastion → VM 电源」启动', 409);
     }
   }
@@ -876,7 +885,7 @@ export class App extends EventEmitter {
   /** 自动拉起隧道前先确认 VM 在运行；读不到状态时保持原有行为。 */
   private async autoStartBastionTunnel(): Promise<void> {
     const phase = await this.readVmPowerSafe();
-    if (phase && isVmStopped(phase)) {
+    if (phase && isVmStoppedOrStopping(phase)) {
       this.logger.info('bastion', `VM 当前为 ${phase}，跳过自动启动 50022 隧道`);
       return;
     }

@@ -13,7 +13,7 @@ import {
   buildPowerArgs,
   createAzRunner,
   describePowerError,
-  isVmStopped,
+  isVmStoppedOrStopping,
   parsePowerState,
 } from '../src/bastion/vm.js';
 
@@ -89,13 +89,13 @@ describe('parsePowerState', () => {
   });
 });
 
-describe('isVmStopped', () => {
+describe('isVmStoppedOrStopping', () => {
   it.each(['stopped', 'deallocated', 'stopping'] as const)('treats %s as stopped', (phase) => {
-    expect(isVmStopped(phase)).toBe(true);
+    expect(isVmStoppedOrStopping(phase)).toBe(true);
   });
 
   it.each(['running', 'starting', 'unknown'] as const)('treats %s as not stopped', (phase) => {
-    expect(isVmStopped(phase)).toBe(false);
+    expect(isVmStoppedOrStopping(phase)).toBe(false);
   });
 });
 
@@ -446,6 +446,43 @@ describe('VmPowerController', () => {
     expect(snapshot.operation).toBeNull();
     expect(snapshot.lastError).toBeNull();
   });
+
+  it('reports an unreadable state instead of a stale phase', async () => {
+    let broken = false;
+    const { controller } = harness((args) => {
+      if (broken) return failed("Please run 'az login' to setup account.");
+      return args[1] === 'get-instance-view' ? instanceView('deallocated') : ok();
+    });
+
+    expect(await controller.readPhase()).toBe('deallocated');
+    broken = true;
+    expect(await controller.readPhase()).toBeNull();
+    expect(controller.snapshot().phase).toBe('deallocated');
+    expect(controller.snapshot().lastError).toContain('az login');
+  });
+
+  it('keeps masking with the last known profile after the config is reset', async () => {
+    let profile: BastionProfile | null = PROFILE as BastionProfile;
+    const controller = new VmPowerController({
+      logger: new Logger({ mirrorToConsole: false }),
+      profile: () => profile,
+      beforeStop: async () => undefined,
+      afterRunning: async () => undefined,
+      runAz: async (args) => {
+        if (args[1] === 'get-instance-view') return instanceView('running');
+        return failed(`ERROR: cannot reach ${ID}`);
+      },
+    });
+
+    const pending = controller.deallocate();
+    profile = null;
+    await settle(controller);
+    await pending;
+
+    const snapshot = controller.snapshot();
+    expect(snapshot.lastError).not.toContain(ID);
+    expect(snapshot.lastError).toContain('***');
+  });
 });
 
 const FULL_PROFILE: BastionProfile = {
@@ -548,6 +585,27 @@ describe('App VM power wiring', () => {
     stubAz(app, () => instanceView('deallocated'));
 
     await expect(app.openRdp()).rejects.toThrow('VM 当前已关机');
+    await app.shutdown();
+  });
+
+  it('starts the tunnel again once the power state becomes unreadable', async () => {
+    const app = await createApp(true);
+    const ensure = vi.spyOn(app.bastion, 'ensure').mockResolvedValue(undefined);
+    let broken = false;
+    stubAz(app, () => {
+      if (broken) return Promise.reject(new Error('spawn az ENOENT'));
+      return instanceView('deallocated');
+    });
+    const autoStart = (
+      app as unknown as { autoStartBastionTunnel: () => Promise<void> }
+    ).autoStartBastionTunnel.bind(app);
+
+    await autoStart();
+    expect(ensure).not.toHaveBeenCalled();
+
+    broken = true;
+    await autoStart();
+    expect(ensure).toHaveBeenCalledTimes(1);
     await app.shutdown();
   });
 });

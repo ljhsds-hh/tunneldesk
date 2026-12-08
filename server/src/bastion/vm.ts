@@ -9,11 +9,7 @@ import type { Logger } from '../util/logger.js';
 import { runCommand, type CommandResult } from '../util/process.js';
 import { clampText, summarizeError, toSingleLine } from '../util/text.js';
 import { locateAzureCli } from './command.js';
-import { maskSecrets } from './mask.js';
-
-export type { VmPowerOperation, VmPowerPhase };
-
-type ProfileSecrets = Pick<BastionProfile, 'name' | 'resourceGroup' | 'targetResourceId'> | null;
+import { maskSecrets, type BastionSecrets } from './mask.js';
 
 const READ_TIMEOUT_MS = 30_000;
 const POWER_TIMEOUT_MS = 600_000;
@@ -78,12 +74,13 @@ export function parsePowerState(stdout: string): VmPowerPhase {
   }
 }
 
-export function isVmStopped(phase: VmPowerPhase): boolean {
+/** 停机或正在停机：此时拉起隧道必然失败。 */
+export function isVmStoppedOrStopping(phase: VmPowerPhase): boolean {
   return phase === 'stopped' || phase === 'deallocated' || phase === 'stopping';
 }
 
 /** Classifies az output into an actionable, masked, single-line message. */
-export function describePowerError(text: string, profile: ProfileSecrets): PowerErrorInfo {
+export function describePowerError(text: string, profile: BastionSecrets | null): PowerErrorInfo {
   const masked = toSingleLine(maskSecrets(String(text ?? ''), profile));
   if (!masked) return { message: 'VM 电源操作失败', authorizationFailed: false };
   if (AUTHORIZATION_FAILED.test(masked)) return { message: AUTHORIZATION_HINT, authorizationFailed: true };
@@ -132,6 +129,7 @@ export class VmPowerController extends EventEmitter {
   private checkedAt: string | null = null;
   private lastError: string | null = null;
   private authorizationFailed = false;
+  private lastProfile: BastionProfile | null = null;
   private readonly runAz: (args: string[], timeoutMs: number) => Promise<CommandResult>;
 
   constructor(private readonly options: VmPowerControllerOptions) {
@@ -153,35 +151,53 @@ export class VmPowerController extends EventEmitter {
     return this.operation !== null;
   }
 
-  /** Reads the power state once; skipped while an operation is running. */
-  async refresh(): Promise<VmPowerSnapshot> {
-    const id = this.requireProfile().targetResourceId;
-    if (this.operation) return this.snapshot();
+  /**
+   * Reads the power state once. Returns `null` when the state could not be
+   * determined, so callers never mistake a stale phase for a fresh one.
+   * Skipped while an operation is running.
+   */
+  async readPhase(): Promise<VmPowerPhase | null> {
+    const resourceId = this.requireProfile().targetResourceId;
+    if (this.operation) return this.phase;
     try {
-      await this.readState(id);
+      const phase = await this.readState(resourceId);
       this.clearError();
+      return phase;
     } catch (error) {
-      this.recordFailure(error);
+      this.recordFailure(error, false);
+      return null;
     }
+  }
+
+  /** Reads the power state once and returns the published snapshot. */
+  async refresh(): Promise<VmPowerSnapshot> {
+    const phase = await this.readPhase();
+    if (phase === null && this.lastError) this.options.logger.error('vm', this.lastError);
     return this.snapshot();
   }
 
   /** Triggers a start and returns immediately; the result arrives via snapshot(). */
   async start(): Promise<void> {
-    const id = this.beginOperation('start');
-    void this.runStart(id);
+    const resourceId = this.beginOperation('start');
+    void this.runStart(resourceId);
   }
 
   /** Triggers a deallocate and returns immediately; the result arrives via snapshot(). */
   async deallocate(): Promise<void> {
-    const id = this.beginOperation('deallocate');
-    void this.runDeallocate(id);
+    const resourceId = this.beginOperation('deallocate');
+    void this.runDeallocate(resourceId);
   }
 
   private requireProfile(): BastionProfile {
     const profile = this.options.profile();
     if (!profile) throw new Error('尚未配置 Azure Bastion');
+    this.lastProfile = profile;
     return profile;
+  }
+
+  /** 脱敏用：配置在操作进行中被重置时，仍用最后一次已知的三个敏感值。 */
+  private secrets(): BastionSecrets | null {
+    return this.options.profile() ?? this.lastProfile;
   }
 
   private beginOperation(operation: VmPowerOperation): string {
@@ -198,26 +214,30 @@ export class VmPowerController extends EventEmitter {
     this.authorizationFailed = false;
   }
 
-  private async readState(id: string): Promise<VmPowerPhase> {
-    const result = await this.runAz(buildInstanceViewArgs(id), READ_TIMEOUT_MS);
-    if (result.code !== 0) throw new Error(`${result.stderr}\n${result.stdout}`);
+  private async readState(resourceId: string): Promise<VmPowerPhase> {
+    const result = await this.runAzChecked(buildInstanceViewArgs(resourceId), READ_TIMEOUT_MS);
     this.phase = parsePowerState(result.stdout);
     this.checkedAt = new Date().toISOString();
     this.emit('change');
     return this.phase;
   }
 
-  private async runPower(action: VmPowerOperation, id: string): Promise<void> {
-    const result = await this.runAz(buildPowerArgs(action, id), POWER_TIMEOUT_MS);
-    if (result.code !== 0) throw new Error(`${result.stderr}\n${result.stdout}`);
+  private async runPower(action: VmPowerOperation, resourceId: string): Promise<void> {
+    await this.runAzChecked(buildPowerArgs(action, resourceId), POWER_TIMEOUT_MS);
   }
 
-  private recordFailure(error: unknown): void {
+  private async runAzChecked(args: string[], timeoutMs: number): Promise<CommandResult> {
+    const result = await this.runAz(args, timeoutMs);
+    if (result.code !== 0) throw new Error(`${result.stderr}\n${result.stdout}`);
+    return result;
+  }
+
+  private recordFailure(error: unknown, log = true): void {
     const text = error instanceof Error ? error.message : String(error ?? '');
-    const info = describePowerError(text, this.options.profile());
+    const info = describePowerError(text, this.secrets());
     this.lastError = info.message;
     this.authorizationFailed = info.authorizationFailed;
-    this.options.logger.error('vm', info.message);
+    if (log) this.options.logger.error('vm', info.message);
     this.emit('change');
   }
 
@@ -230,11 +250,11 @@ export class VmPowerController extends EventEmitter {
     }
   }
 
-  private async runStart(id: string): Promise<void> {
+  private async runStart(resourceId: string): Promise<void> {
     let lastRead: VmPowerPhase = this.phase;
     let optimistic = false;
     try {
-      lastRead = await this.readState(id);
+      lastRead = await this.readState(resourceId);
       if (lastRead === 'running') {
         this.options.logger.info('vm', 'VM 已在运行，跳过启动');
       } else {
@@ -242,8 +262,8 @@ export class VmPowerController extends EventEmitter {
         optimistic = true;
         this.emit('change');
         this.options.logger.info('vm', '正在启动 VM');
-        await this.runPower('start', id);
-        lastRead = await this.readState(id);
+        await this.runPower('start', resourceId);
+        lastRead = await this.readState(resourceId);
         optimistic = false;
         if (lastRead !== 'running') {
           throw new Error(`启动后 VM 状态为 ${lastRead}，请稍后刷新状态确认`);
@@ -261,12 +281,12 @@ export class VmPowerController extends EventEmitter {
     }
   }
 
-  private async runDeallocate(id: string): Promise<void> {
+  private async runDeallocate(resourceId: string): Promise<void> {
     let lastRead: VmPowerPhase = this.phase;
     let optimistic = false;
     try {
       await this.options.beforeStop();
-      lastRead = await this.readState(id);
+      lastRead = await this.readState(resourceId);
       if (lastRead === 'deallocated') {
         this.options.logger.info('vm', 'VM 已处于已释放状态，跳过释放');
         return;
@@ -275,8 +295,8 @@ export class VmPowerController extends EventEmitter {
       optimistic = true;
       this.emit('change');
       this.options.logger.info('vm', '正在关闭并释放 VM');
-      await this.runPower('deallocate', id);
-      lastRead = await this.readState(id);
+      await this.runPower('deallocate', resourceId);
+      lastRead = await this.readState(resourceId);
       optimistic = false;
       if (lastRead !== 'deallocated' && lastRead !== 'stopped') {
         throw new Error(`释放后 VM 状态为 ${lastRead}，请稍后刷新状态确认`);
