@@ -264,11 +264,13 @@ export function CopyButton({
   label = '复制',
   ariaLabel,
   onError,
+  disabled = false,
 }: {
   value: string;
   label?: string;
   ariaLabel?: string;
   onError?: () => void;
+  disabled?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
@@ -285,6 +287,7 @@ export function CopyButton({
       className={`copy${copied ? ' copy--done' : ''}`}
       aria-label={accessibleLabel}
       title={accessibleLabel}
+      disabled={disabled}
       onClick={async () => {
         const ok = await copyText(value);
         setCopied(ok);

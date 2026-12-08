@@ -64,15 +64,22 @@ export type VmPowerPhase = 'unknown' | 'starting' | 'running' | 'stopping' | 'st
 
 export type VmPowerOperation = 'start' | 'deallocate';
 
+export interface VmPowerCompleted {
+  /** 每次电源操作结束递增；前端据此判断这条结果是否已经处理过。 */
+  seq: number;
+  action: VmPowerOperation;
+  /** 是否真正执行了 az 电源命令；VM 已处于目标状态而被跳过时为 false。 */
+  executed: boolean;
+  ok: boolean;
+  authorizationFailed: boolean;
+}
+
 export interface VmPowerSnapshot {
   phase: VmPowerPhase;
   /** 用户发起且仍在进行的电源操作；null 表示空闲。 */
   operation: VmPowerOperation | null;
-  /**
-   * 最近一次操作真正执行过的 az 电源命令；VM 已处于目标状态而被跳过时保持 null。
-   * 前端据此判断「这台机器确实做过开关机」，避免把空操作当成权限验证。
-   */
-  lastExecuted: VmPowerOperation | null;
+  /** 最近一次结束的电源操作结果；配置变更或重置后清空。 */
+  lastCompleted: VmPowerCompleted | null;
   checkedAt: string | null;
   lastError: string | null;
   /** 最近一次失败是权限不足；界面据此给出可操作提示。 */

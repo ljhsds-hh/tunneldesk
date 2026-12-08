@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { api, formatRelative } from '../api';
 import {
   IconBolt,
@@ -13,7 +13,8 @@ import {
 } from '../icons';
 import { Badge, Button, Card, ConfirmDialog, CopyButton, Drawer, Field, Toggle } from '../ui';
 import { useApp } from '../App';
-import type { TunnelPhase, VmPowerOperation, VmPowerPhase } from '../types';
+import type { TunnelPhase, VmPowerPhase } from '../types';
+import { ACCOUNT_MAX_LENGTH, buildSelfCheck, readAck, validateAccount, writeAck } from '../vmPower';
 
 const TUNNEL_LABEL: Record<TunnelPhase, string> = {
   idle: '未启动',
@@ -48,53 +49,6 @@ const VM_TONE: Record<VmPowerPhase, 'neutral' | 'ok' | 'warn' | 'danger'> = {
   stopped: 'neutral',
   deallocated: 'neutral',
 };
-
-const VM_POWER_ACK = 'tunneldesk-vm-power-ack';
-const VM_POWER_VERIFIED = {
-  start: 'tunneldesk-vm-power-verified-start',
-  deallocate: 'tunneldesk-vm-power-verified-deallocate',
-} as const;
-
-const ID_PLACEHOLDER = '<VM 资源 ID>';
-const ACCOUNT_PLACEHOLDER = '<上一步输出的账号>';
-/** 拼进命令行前限制字符集，并禁止以 - 开头（会被 az 当成选项）。 */
-const ACCOUNT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9@._-]*$/;
-
-const SELF_CHECK: Array<{ title: string; command: (id: string, account: string) => string; criteria: string }> = [
-  {
-    title: '确认当前 az 账号',
-    command: () => 'az account show --query user.name -o tsv',
-    criteria: '输出的就是当前 az login 的账号；把它填进上面的输入框，下面的命令就会带上它。',
-  },
-  {
-    title: '查看该账号在这台 VM 上的角色',
-    command: (id, account) => `az role assignment list --assignee ${account} --scope ${id} -o table`,
-    criteria: '出现 Contributor / Owner / Virtual Machine Contributor 即具备；只有 Reader 则不具备。',
-  },
-  {
-    title: '读取电源状态（零风险）',
-    command: (id) =>
-      `az vm get-instance-view --ids ${id} --query "instanceView.statuses[?starts_with(code,'PowerState/')].code" -o tsv`,
-    criteria: '能输出 PowerState/running 说明读权限正常。',
-  },
-];
-
-function readFlag(key: string): boolean {
-  try {
-    return localStorage.getItem(key) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function writeFlag(key: string, value: boolean): void {
-  try {
-    if (value) localStorage.setItem(key, '1');
-    else localStorage.removeItem(key);
-  } catch {
-    /* 隐私模式下可能不可写 */
-  }
-}
 
 function maskText(value: string): string {
   if (!value) return '未填写';
@@ -222,7 +176,7 @@ function BastionFields({
 }
 
 export function BastionCard() {
-  const { snap, refresh, toast } = useApp();
+  const { snap, refresh, toast, vmPowerVerified } = useApp();
   const profile = snap?.bastion.profile ?? null;
   const tunnel = snap?.bastion.tunnel;
   const rdpSessions = snap?.bastion.rdpSessions ?? [];
@@ -237,10 +191,6 @@ export function BastionCard() {
   const [confirmDeallocate, setConfirmDeallocate] = useState(false);
   const [noticeOpen, setNoticeOpen] = useState(false);
   const [account, setAccount] = useState('');
-  const [verified, setVerified] = useState<{ start: boolean; deallocate: boolean }>(() => ({
-    start: readFlag(VM_POWER_VERIFIED.start),
-    deallocate: readFlag(VM_POWER_VERIFIED.deallocate),
-  }));
   const [busy, setBusy] = useState<
     'start' | 'stop' | 'rdp' | 'kill' | 'reset' | 'toggle' | 'vm-start' | 'vm-deallocate' | 'vm-refresh' | null
   >(null);
@@ -254,77 +204,18 @@ export function BastionCard() {
   const canStart = !vmBusy && (vmPhase === 'stopped' || vmPhase === 'deallocated' || vmPhase === 'unknown');
   const canDeallocate = !vmBusy && vmPhase === 'running';
 
-  const trimmedAccount = account.trim();
-  const accountError =
-    trimmedAccount && !ACCOUNT_PATTERN.test(trimmedAccount)
-      ? '只能包含字母、数字、@、.、_、-，且不能以 - 开头'
-      : null;
-  const accountText = trimmedAccount && !accountError ? trimmedAccount : ACCOUNT_PLACEHOLDER;
-  const copyId = profile?.targetResourceId ?? ID_PLACEHOLDER;
-
-  const powerVerified = verified.start && verified.deallocate;
-  const showSelfCheck = !powerVerified || vm?.authorizationFailed === true;
-
-  const lastOperation = useRef<VmPowerOperation | null>(null);
-
-  const markVerified = (operation: 'start' | 'deallocate', value: boolean) => {
-    writeFlag(VM_POWER_VERIFIED[operation], value);
-    setVerified((prev) => ({ ...prev, [operation]: value }));
-  };
-
-  // 电源操作是后台执行的，成功与否只能从快照里判断：操作从进行中变为空闲的那一刻结算。
-  // 只有真正执行过 az 电源命令（lastExecuted）才算验证过权限，跳过命令的空操作不算。
-  useEffect(() => {
-    const operation = vm?.operation ?? null;
-    const previous = lastOperation.current;
-    lastOperation.current = operation;
-    if (!previous || operation !== null) return;
-
-    if (vm?.authorizationFailed) {
-      markVerified(previous, false);
-      return;
-    }
-    if (vm?.lastError || vm?.lastExecuted !== previous) return;
-    const succeeded =
-      previous === 'start'
-        ? vm?.phase === 'running'
-        : vm?.phase === 'deallocated' || vm?.phase === 'stopped';
-    if (succeeded) markVerified(previous, true);
-  }, [vm?.operation, vm?.phase, vm?.lastError, vm?.authorizationFailed, vm?.lastExecuted]);
+  const accountError = validateAccount(account);
+  const accountText = account.trim() && !accountError ? account.trim() : '';
+  const selfCheck = buildSelfCheck(profile?.targetResourceId ?? null, accountText);
+  const showSelfCheck = !vmPowerVerified || vm?.authorizationFailed === true;
 
   const ackPowerNotice = () => {
-    writeFlag(VM_POWER_ACK, true);
-  };
-
-  const runPower = async (action: 'start' | 'deallocate') => {
-    setBusy(action === 'start' ? 'vm-start' : 'vm-deallocate');
-    try {
-      if (action === 'start') await api.startVm();
-      else await api.deallocateVm();
-      toast(action === 'start' ? '已发起启动，VM 运行后自动恢复隧道' : '已发起关闭并释放', 'ok');
-      await refresh();
-    } catch (err) {
-      toast((err as Error).message, 'error');
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const refreshVm = async () => {
-    setBusy('vm-refresh');
-    try {
-      await api.refreshVmPower();
-      await refresh();
-    } catch (err) {
-      toast((err as Error).message, 'error');
-    } finally {
-      setBusy(null);
-    }
+    writeAck();
   };
 
   const requestStart = () => {
-    if (powerVerified || readFlag(VM_POWER_ACK)) {
-      void runPower('start');
+    if (vmPowerVerified || readAck()) {
+      void run('vm-start', () => api.startVm(), '已发起启动，VM 运行后自动恢复隧道');
       return;
     }
     setNoticeOpen(true);
@@ -402,7 +293,7 @@ export function BastionCard() {
   };
 
   const run = async (
-    key: 'start' | 'stop' | 'rdp' | 'kill' | 'reset',
+    key: 'start' | 'stop' | 'rdp' | 'kill' | 'reset' | 'vm-start' | 'vm-deallocate' | 'vm-refresh',
     action: () => Promise<unknown>,
     message: string,
   ) => {
@@ -710,7 +601,7 @@ export function BastionCard() {
                 icon={<IconRefresh size={14} />}
                 loading={busy === 'vm-refresh'}
                 disabled={vmBusy || busy !== null}
-                onClick={() => void refreshVm()}
+                onClick={() => void run('vm-refresh', () => api.refreshVmPower(), '')}
               >
                 刷新状态
               </Button>
@@ -735,6 +626,7 @@ export function BastionCard() {
                     <input
                       className="input input--mono"
                       value={account}
+                      maxLength={ACCOUNT_MAX_LENGTH}
                       onChange={(event) => setAccount(event.target.value)}
                       placeholder="name@contoso.com"
                       spellCheck={false}
@@ -742,28 +634,31 @@ export function BastionCard() {
                   </Field>
                 </div>
                 <ol className="vm-power__steps">
-                  {SELF_CHECK.map((step) => (
+                  {selfCheck.map((step) => (
                     <li key={step.title}>
                       <strong className="small">{step.title}</strong>
-                      <code className="mono">{step.command(ID_PLACEHOLDER, accountText)}</code>
+                      <code className="mono">{step.display}</code>
                       <CopyButton
-                        value={step.command(copyId, accountText)}
+                        value={step.copy}
                         label="复制"
                         ariaLabel={`复制命令：${step.title}`}
+                        disabled={step.needsAccount && !accountText}
                         onError={() => toast('复制失败，请手动选择文本', 'error')}
                       />
-                      <span className="muted small">{step.criteria}</span>
+                      <span className="muted small">
+                        {step.needsAccount && !accountText ? '先填上面的账号，这条命令才能直接执行。' : step.criteria}
+                      </span>
                     </li>
                   ))}
                 </ol>
                 <p className="muted small">
-                  命令里的 {'<VM 资源 ID>'} 只是显示用的占位符，点「复制」会自动换成真实值；账号没填时保留占位符。
+                  命令里的 {'<VM 资源 ID>'} 只是显示用的占位符，点「复制」会自动换成真实值。
                   {' '}最直接的验证是直接点「启动 VM」：权限不足会立刻失败，VM 不会有任何变化。
                 </p>
               </details>
             ) : (
               <p className="muted small">
-                已验证本机可以启动并释放这台 VM，权限自检说明已隐藏；权限变更导致操作失败时会重新显示。
+                已验证本机可以启动并释放这台 VM，权限自检说明已隐藏；权限变更或换一台 VM 后会重新显示。
               </p>
             )}
           </div>
@@ -835,7 +730,7 @@ export function BastionCard() {
         onConfirm={() => {
           ackPowerNotice();
           setNoticeOpen(false);
-          void runPower('start');
+          void run('vm-start', () => api.startVm(), '已发起启动，VM 运行后自动恢复隧道');
         }}
       />
 
@@ -848,7 +743,7 @@ export function BastionCard() {
         onCancel={() => setConfirmDeallocate(false)}
         onConfirm={() => {
           setConfirmDeallocate(false);
-          void runPower('deallocate');
+          void run('vm-deallocate', () => api.deallocateVm(), '已发起关闭并释放');
         }}
       />
     </Card>

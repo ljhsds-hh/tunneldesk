@@ -378,17 +378,20 @@ async function handleApi(app: App, req: http.IncomingMessage, res: http.ServerRe
   }
 
   if (method === 'POST' && pathname === '/api/bastion/vm/refresh') {
+    assertLoopbackSocket(req);
     sendJson(res, 200, { vm: await app.refreshVmPower() });
     return;
   }
 
   if (method === 'POST' && pathname === '/api/bastion/vm/start') {
+    assertLoopbackSocket(req);
     await app.startVm();
     sendJson(res, 202, { ok: true });
     return;
   }
 
   if (method === 'POST' && pathname === '/api/bastion/vm/deallocate') {
+    assertLoopbackSocket(req);
     await app.deallocateVm();
     sendJson(res, 202, { ok: true });
     return;
@@ -468,6 +471,17 @@ function isTrustedOrigin(req: http.IncomingMessage): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * `Host` / `Origin` 头可以被伪造：控制台被显式绑定到 `0.0.0.0` 时，局域网请求
+ * 能带着 `Host: 127.0.0.1` 通过上面的校验。破坏性的电源路由因此额外要求连接
+ * 本身来自回环地址。
+ */
+function assertLoopbackSocket(req: http.IncomingMessage): void {
+  const address = req.socket.remoteAddress ?? '';
+  const loopback = address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
+  if (!loopback) throw new AppError('电源操作仅允许本机发起', 403);
 }
 
 async function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {

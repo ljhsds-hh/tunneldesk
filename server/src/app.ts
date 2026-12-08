@@ -208,6 +208,7 @@ export class App extends EventEmitter {
   async shutdown(): Promise<void> {
     if (this.ticker) clearInterval(this.ticker);
     if (this.firewallTimer) clearInterval(this.firewallTimer);
+    this.vmPower.cancel();
     this.link.disconnect();
     await this.bastion.shutdown();
     await this.proxy.stop();
@@ -309,6 +310,7 @@ export class App extends EventEmitter {
       if (!profile) throw new AppError('请先完成 Azure Bastion 配置', 409);
       host = '127.0.0.1';
       port = BASTION_LOCAL_PORT;
+      await this.assertVmRunning();
       try {
         await this.bastion.ensure();
       } catch (error) {
@@ -766,6 +768,8 @@ export class App extends EventEmitter {
     if (targetChanged) {
       this.link.disconnect();
       await this.bastion.stopAll();
+      // 目标 VM 变了：旧 VM 的电源状态、错误与完成记录全部作废。
+      this.vmPower.reset();
     }
 
     await this.store.update((draft) => {
@@ -788,6 +792,7 @@ export class App extends EventEmitter {
     if (!this.store.get().bastion) throw new AppError('尚未配置 Azure Bastion', 404);
     this.link.disconnect();
     await this.bastion.stopAll();
+    this.vmPower.reset();
     cleanRdpDir(path.join(appDataDir(), 'rdp'));
     await this.store.update((draft) => {
       draft.bastion = null;
@@ -798,6 +803,7 @@ export class App extends EventEmitter {
 
   async startBastionTunnel(): Promise<void> {
     if (!this.store.get().bastion) throw new AppError('尚未配置 Azure Bastion', 409);
+    await this.assertVmRunning();
     try {
       await this.bastion.ensure();
     } catch (error) {
@@ -812,6 +818,7 @@ export class App extends EventEmitter {
 
   async killBastionPortOwner(): Promise<void> {
     if (!this.store.get().bastion) throw new AppError('尚未配置 Azure Bastion', 409);
+    await this.assertVmRunning();
     this.link.disconnect();
     try {
       await this.bastion.killPortOwner();
@@ -860,7 +867,10 @@ export class App extends EventEmitter {
     try {
       const phase = await this.vmPower.readPhase();
       if (phase === null) {
-        this.logger.warn('vm', '读取 VM 电源状态失败，保持现有行为');
+        this.logger.warn(
+          'vm',
+          this.vmPower.isBusy() ? '电源操作进行中，暂不读取电源状态' : '读取 VM 电源状态失败，保持现有行为',
+        );
       }
       return phase;
     } catch (error) {

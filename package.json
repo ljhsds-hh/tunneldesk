@@ -17,7 +17,7 @@
     "start": "node server/dist/index.js",
     "dev:server": "npm --workspace server run dev",
     "dev:web": "npm --workspace web run dev",
-    "test": "npm --workspace server run test",
+    "test": "npm --workspace server run test && npm --workspace web run test",
     "typecheck": "npm --workspace server run typecheck && npm --workspace web run typecheck"
   }
 }

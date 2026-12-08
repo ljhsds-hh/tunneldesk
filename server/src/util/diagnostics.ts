@@ -51,6 +51,7 @@ export function buildDiagnosticsReport(input: DiagnosticsInput): { filename: str
     ? scrub(payload.bastion.tunnel.lastError)
     : null;
   payload.bastion.tunnel.diagnostics = payload.bastion.tunnel.diagnostics.map(scrub);
+  payload.bastion.vm.lastError = payload.bastion.vm.lastError ? scrub(payload.bastion.vm.lastError) : null;
 
   const generatedAt = new Date().toISOString();
   const report = {

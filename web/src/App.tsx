@@ -21,6 +21,7 @@ import { ProxyPage } from './pages/Proxy';
 import { ConnectionPage } from './pages/Connection';
 import { SettingsPage } from './pages/Settings';
 import { APP_VERSION } from './version';
+import { useVmPowerVerification } from './vmPower';
 
 export type Route = 'overview' | 'mappings' | 'quick' | 'proxy' | 'connection' | 'settings';
 
@@ -44,6 +45,8 @@ interface AppContextValue {
   navigate: (route: Route) => void;
   theme: 'dark' | 'light';
   toggleTheme: () => void;
+  /** 这台电脑是否已验证能启动并释放当前配置的 VM。 */
+  vmPowerVerified: boolean;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -166,9 +169,15 @@ export default function App() {
     });
   }, [snap?.serverTime]);
 
+  // 电源操作在后台执行，结算必须挂在常驻组件上，用户切走页面也不能漏记。
+  const vmPowerVerified = useVmPowerVerification(
+    snap?.bastion.vm ?? null,
+    snap?.bastion.profile?.targetResourceId ?? null,
+  ).powerVerified;
+
   const value = useMemo<AppContextValue>(
-    () => ({ snap, refresh, toast, history, route, navigate, theme, toggleTheme }),
-    [snap, refresh, toast, history, route, navigate, theme, toggleTheme],
+    () => ({ snap, refresh, toast, history, route, navigate, theme, toggleTheme, vmPowerVerified }),
+    [snap, refresh, toast, history, route, navigate, theme, toggleTheme, vmPowerVerified],
   );
 
   const Page =
