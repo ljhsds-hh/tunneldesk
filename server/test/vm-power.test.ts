@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { App } from '../src/app.js';
 import type { BastionProfile } from '../src/types.js';
 import { Logger } from '../src/util/logger.js';
 import type { CommandResult } from '../src/util/process.js';
@@ -417,5 +421,109 @@ describe('VmPowerController', () => {
     expect(snapshot.phase).toBe('running');
     expect(snapshot.operation).toBeNull();
     expect(snapshot.lastError).toBeNull();
+  });
+});
+
+const FULL_PROFILE: BastionProfile = {
+  name: PROFILE.name,
+  resourceGroup: PROFILE.resourceGroup,
+  targetResourceId: ID,
+  rdpUsername: '',
+  rdpPasswordCipher: null,
+  autoStartTunnel: true,
+  rdpUseAllMonitors: false,
+  updatedAt: '2026-12-08T00:00:00.000Z',
+};
+
+describe('App VM power wiring', () => {
+  const dataDirs: string[] = [];
+
+  afterEach(() => {
+    delete process.env.TUNNELDESK_DATA_DIR;
+    for (const dir of dataDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  async function createApp(withProfile = false): Promise<App> {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-vm-'));
+    dataDirs.push(dir);
+    process.env.TUNNELDESK_DATA_DIR = dir;
+    const { App: AppCtor } = await import('../src/app.js');
+    const app = new AppCtor();
+    if (withProfile) {
+      await app.store.update((draft) => {
+        draft.bastion = FULL_PROFILE;
+      });
+    }
+    return app;
+  }
+
+  function stubAz(app: App, respond: () => CommandResult | Promise<CommandResult>) {
+    return vi
+      .spyOn(
+        app.vmPower as unknown as { runAz: (args: string[], timeoutMs: number) => Promise<CommandResult> },
+        'runAz',
+      )
+      .mockImplementation(async () => respond());
+  }
+
+  it('rejects power requests without a bastion profile', async () => {
+    const app = await createApp();
+    await expect(app.refreshVmPower()).rejects.toMatchObject({ status: 409 });
+    await expect(app.startVm()).rejects.toMatchObject({ status: 409 });
+    await expect(app.deallocateVm()).rejects.toMatchObject({ status: 409 });
+    await app.shutdown();
+  });
+
+  it('exposes an empty vm power state in the snapshot', async () => {
+    const app = await createApp();
+    expect(app.snapshot().bastion.vm).toEqual({
+      phase: 'unknown',
+      operation: null,
+      checkedAt: null,
+      lastError: null,
+      authorizationFailed: false,
+    });
+    await app.shutdown();
+  });
+
+  it('reports a busy power operation as a conflict', async () => {
+    const app = await createApp(true);
+    vi.spyOn(app.vmPower, 'start').mockRejectedValue(new Error('已有电源操作正在进行'));
+    await expect(app.startVm()).rejects.toMatchObject({
+      status: 409,
+      message: '已有电源操作正在进行',
+    });
+    await app.shutdown();
+  });
+
+  it('skips the automatic tunnel while the VM is stopped', async () => {
+    const app = await createApp(true);
+    const ensure = vi.spyOn(app.bastion, 'ensure').mockResolvedValue(undefined);
+    stubAz(app, () => instanceView('deallocated'));
+
+    await (app as unknown as { autoStartBastionTunnel: () => Promise<void> }).autoStartBastionTunnel();
+
+    expect(ensure).not.toHaveBeenCalled();
+    await app.shutdown();
+  });
+
+  it('keeps starting the tunnel when the power state cannot be read', async () => {
+    const app = await createApp(true);
+    const ensure = vi.spyOn(app.bastion, 'ensure').mockResolvedValue(undefined);
+    stubAz(app, () => Promise.reject(new Error('spawn az ENOENT')));
+
+    await (app as unknown as { autoStartBastionTunnel: () => Promise<void> }).autoStartBastionTunnel();
+
+    expect(ensure).toHaveBeenCalledTimes(1);
+    await app.shutdown();
+  });
+
+  it('blocks tunnel-dependent actions while the VM is stopped', async () => {
+    const app = await createApp(true);
+    stubAz(app, () => instanceView('deallocated'));
+
+    await expect(app.openRdp()).rejects.toThrow('VM 当前已关机');
+    await app.shutdown();
   });
 });

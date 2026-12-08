@@ -377,6 +377,23 @@ async function handleApi(app: App, req: http.IncomingMessage, res: http.ServerRe
     return;
   }
 
+  if (method === 'POST' && pathname === '/api/bastion/vm/refresh') {
+    sendJson(res, 200, { vm: await app.refreshVmPower() });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/bastion/vm/start') {
+    await app.startVm();
+    sendJson(res, 202, { ok: true });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/bastion/vm/deallocate') {
+    await app.deallocateVm();
+    sendJson(res, 202, { ok: true });
+    return;
+  }
+
   throw new AppError('接口不存在', 404);
 }
 

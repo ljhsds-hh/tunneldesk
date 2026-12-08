@@ -114,7 +114,7 @@ export class BastionManager extends EventEmitter {
     super();
   }
 
-  snapshot(): BastionSnapshot {
+  snapshot(): Omit<BastionSnapshot, 'vm'> {
     const profile = this.options.profile();
     const maskProfile = profile ?? this.lastProfile;
     const tunnel: BastionTunnelState = {

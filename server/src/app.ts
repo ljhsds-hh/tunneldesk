@@ -12,6 +12,8 @@ import type {
   HostPublicConfig,
   MappingConfig,
   ProxySettings,
+  VmPowerPhase,
+  VmPowerSnapshot,
 } from './types.js';
 import { ConfigStore, clampPort, defaultConfig, ensureAppDirs, sanitizeProxy } from './config/store.js';
 import { Logger } from './util/logger.js';
@@ -41,6 +43,7 @@ import { BASTION_LOCAL_PORT } from './bastion/command.js';
 import { encryptPassword } from './bastion/dpapi.js';
 import { cleanRdpDir } from './bastion/rdp.js';
 import { validateBastionInput } from './bastion/validate.js';
+import { VmPowerController, isVmStopped } from './bastion/vm.js';
 import { buildDiagnosticsReport } from './util/diagnostics.js';
 import { APP_VERSION } from './version.js';
 
@@ -112,6 +115,7 @@ export class App extends EventEmitter {
   readonly firewall: FirewallManager;
   readonly proxy: HttpProxyServer;
   readonly bastion: BastionManager;
+  readonly vmPower: VmPowerController;
   readonly startedAt = Date.now();
 
   private ticker: NodeJS.Timeout | null = null;
@@ -135,12 +139,22 @@ export class App extends EventEmitter {
       profile: () => this.store.get().bastion,
       dataDir: () => appDataDir(),
     });
+    this.vmPower = new VmPowerController({
+      logger: this.logger,
+      profile: () => this.store.get().bastion,
+      beforeStop: async () => {
+        this.link.disconnect();
+        await this.bastion.stopAll();
+      },
+      afterRunning: () => this.restoreBastionTunnel(),
+    });
 
     this.link.on('state', () => this.emit('change'));
     this.link.on('online', () => {
       void this.handleOnline();
     });
     this.bastion.on('change', () => this.emit('change'));
+    this.vmPower.on('change', () => this.emit('change'));
     this.bastion.on('down', () => {
       // 隧道不可用时暂停 SSH 自动重连，避免对 127.0.0.1:50022 的必然失败重试。
       this.link.setAutoReconnect(false);
@@ -169,11 +183,12 @@ export class App extends EventEmitter {
         this.logger.warn('bastion', 'Bastion 配置缺失，请在「连接管理」重新保存配置');
       } else if (profile.autoStartTunnel) {
         this.logger.info('app', `正在启动 Azure Bastion 隧道（${BASTION_LOCAL_PORT}）`);
-        void this.bastion.ensure().catch((error: Error) => {
+        void this.autoStartBastionTunnel().catch((error: Error) => {
           this.logger.warn('bastion', `隧道自动启动失败：${summarizeError(error)}`);
         });
       } else {
         this.logger.info('bastion', '自动启动已关闭，请先手动启动 50022 隧道');
+        void this.readVmPowerSafe();
       }
     } else if (host && config.settings.reconnect) {
       this.logger.info('app', `正在连接 ${host.name} (${host.host}:${host.port})`);
@@ -220,7 +235,7 @@ export class App extends EventEmitter {
       settings: config.settings,
       link: { ...this.link.info(), hostLabel: host?.name ?? null },
       host: host ? publicHost(host) : null,
-      bastion: this.bastion.snapshot(),
+      bastion: { ...this.bastion.snapshot(), vm: this.vmPower.snapshot() },
       mappings,
       mappingGroupOrder: config.mappingGroupOrder,
       proxy: {
@@ -762,7 +777,7 @@ export class App extends EventEmitter {
     if (targetChanged) {
       const host = this.store.getActiveHost();
       if (host?.connectionType === 'azure-bastion' && profile.autoStartTunnel) {
-        void this.bastion.ensure().catch((error: Error) => {
+        void this.autoStartBastionTunnel().catch((error: Error) => {
           this.logger.warn('bastion', `隧道重新启动失败：${summarizeError(error)}`);
         });
       }
@@ -808,6 +823,7 @@ export class App extends EventEmitter {
 
   async openRdp(): Promise<{ id: string; localPort: number }> {
     if (!this.store.get().bastion) throw new AppError('尚未配置 Azure Bastion', 409);
+    await this.assertVmRunning();
     try {
       const session = await this.bastion.openRdp();
       return { id: session.id, localPort: session.localPort };
@@ -816,10 +832,84 @@ export class App extends EventEmitter {
     }
   }
 
+  async refreshVmPower(): Promise<VmPowerSnapshot> {
+    if (!this.store.get().bastion) throw new AppError('尚未配置 Azure Bastion', 409);
+    return this.vmPower.refresh();
+  }
+
+  async startVm(): Promise<void> {
+    if (!this.store.get().bastion) throw new AppError('尚未配置 Azure Bastion', 409);
+    try {
+      await this.vmPower.start();
+    } catch (error) {
+      throw new AppError((error as Error).message, 409);
+    }
+  }
+
+  async deallocateVm(): Promise<void> {
+    if (!this.store.get().bastion) throw new AppError('尚未配置 Azure Bastion', 409);
+    try {
+      await this.vmPower.deallocate();
+    } catch (error) {
+      throw new AppError((error as Error).message, 409);
+    }
+  }
+
+  /** Best-effort power read; `null` means the state could not be determined. */
+  private async readVmPowerSafe(): Promise<VmPowerPhase | null> {
+    if (!this.store.get().bastion) return null;
+    try {
+      return (await this.vmPower.refresh()).phase;
+    } catch (error) {
+      this.logger.warn('vm', `读取 VM 电源状态失败：${summarizeError(error, 200)}`);
+      return null;
+    }
+  }
+
+  private async assertVmRunning(): Promise<void> {
+    const phase = await this.readVmPowerSafe();
+    if (phase && isVmStopped(phase)) {
+      throw new AppError('VM 当前已关机，请先在「连接管理 → Azure Bastion → VM 电源」启动', 409);
+    }
+  }
+
+  /** 自动拉起隧道前先确认 VM 在运行；读不到状态时保持原有行为。 */
+  private async autoStartBastionTunnel(): Promise<void> {
+    const phase = await this.readVmPowerSafe();
+    if (phase && isVmStopped(phase)) {
+      this.logger.info('bastion', `VM 当前为 ${phase}，跳过自动启动 50022 隧道`);
+      return;
+    }
+    await this.bastion.ensure();
+  }
+
+  /** VM 刚启动时 sshd 可能还没就绪，重试几次再放弃。 */
+  private async restoreBastionTunnel(): Promise<void> {
+    const profile = this.store.get().bastion;
+    if (!profile) return;
+    if (!profile.autoStartTunnel) {
+      this.logger.info('bastion', 'VM 已运行；自动启动已关闭，请手动启动 50022 隧道');
+      return;
+    }
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        await this.bastion.ensure();
+        return;
+      } catch (error) {
+        lastError = error;
+        this.logger.warn('bastion', `恢复 50022 隧道失败（第 ${attempt}/3 次）：${summarizeError(error, 200)}`);
+        if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 10_000));
+      }
+    }
+    throw lastError;
+  }
+
   private async prepareBastion(host: HostConfig): Promise<void> {
     if (host.connectionType !== 'azure-bastion') return;
     const profile = this.store.get().bastion;
     if (!profile) throw new AppError('请先完成 Azure Bastion 配置', 409);
+    await this.assertVmRunning();
     if (!profile.autoStartTunnel) {
       if (!this.bastion.isReady()) throw new AppError('请先启动 50022 隧道', 409);
       return;

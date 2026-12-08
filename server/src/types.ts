@@ -104,6 +104,8 @@ export interface BastionSnapshot {
   profile: BastionPublicProfile | null;
   tunnel: BastionTunnelState;
   rdpSessions: RdpSessionInfo[];
+  /** 由 App 注入；BastionManager 不持有电源状态。 */
+  vm: VmPowerSnapshot;
 }
 
 export interface MappingConfig {
