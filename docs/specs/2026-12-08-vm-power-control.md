@@ -1,0 +1,184 @@
+# 需求规格：Azure VM 电源控制（启动 / 释放）
+
+- 日期：2026-12-08
+- 状态：需求已对齐，待实现
+- 关联文档：`2026-11-10-azure-bastion-mode.md`（Bastion 基线）、`2026-11-10-phase2-protocol-support.md`（阶段二）
+- 需求来源：2026-12-08 对话，用户口述 + 4 轮澄清
+
+---
+
+## 0. 背景
+
+v0.2 起 TunnelDesk 能在程序内托管 Azure Bastion 的 50022 隧道，并一键打开远程桌面。但 VM 本身的开机 / 关机仍需用户打开 Azure 门户操作，程序内做不到：VM 停机后隧道必然失败，用户只能切到浏览器去门户点「启动」，再回到 TunnelDesk 手动重连。
+
+本次把**门户里的「启动 / 停止」**搬进「连接管理 → Azure Bastion」卡片：读取 VM 电源状态、启动 VM、关闭并释放 VM。范围限定为 **ARM 控制面电源状态**，不是在虚拟机内部执行 `shutdown`。
+
+| 术语 | 含义 | 对应命令 |
+| --- | --- | --- |
+| 启动 | 门户的「启动」 | `az vm start --ids <VM 资源 ID>` |
+| 关闭并释放 | 门户的「停止」（释放计算资源、停止计算计费） | `az vm deallocate --ids <VM 资源 ID>` |
+| 已停止（未释放） | 门户里没有对应按钮，仍计计算费 | 本次**不提供**该操作，仅在状态中展示 |
+
+> 门户的「停止」= deallocate。`az vm stop`（保留分配）不是用户所指，本次不做。
+
+---
+
+## 1. 硬约束
+
+| 编号 | 约束 | 说明 |
+| --- | --- | --- |
+| C1 | **零泄漏** | VM 资源 ID / Bastion 名称 / 资源组不得出现在日志、错误文本、诊断输出、SSE 帧中；沿用 `bastion/mask.ts` 的 `maskSecrets`。仓库内不得出现真实值 |
+| C2 | **单 VM** | 只操作 Bastion 配置里 `targetResourceId` 指向的那一台 VM，不提供多 VM 切换 |
+| C3 | **不改 Azure 侧配置** | 只调用电源动作与实例视图读取，不改 VM / NSG / Bastion / 入站规则 |
+| C4 | **破坏性操作必须确认** | 「关闭并释放」必须二次确认；仅在 VM 状态为「运行中」时可用 |
+| C5 | **电源状态不落盘** | 电源状态与权限错误只保存在内存，随快照下发；不写入 `config.json`，避免配置版本迁移 |
+| C6 | **不改变现有监听行为** | 关机时只断开 SSH、停止 50022 隧道与全部远程桌面；本机端口映射监听与内网代理保持现状（监听仍绑定，连接被立即拒绝） |
+| C7 | **权限由使用者自证** | 程序不做自动权限探测；提供自检手顺 + 首次使用提醒 + 权限不足时的可操作提示 |
+
+---
+
+## 2. 功能需求
+
+### FR-1 电源状态读取
+
+- 命令：`az vm get-instance-view --ids <VM 资源 ID> --query "instanceView.statuses[].code" --output json`
+- 解析出 `PowerState/<x>`，映射为下列相位；无 `PowerState/` 项、JSON 非法或 az 失败时为 `unknown`：
+
+| Azure 状态 | 相位 |
+| --- | --- |
+| `PowerState/running` | `running` |
+| `PowerState/starting` | `starting` |
+| `PowerState/stopping` | `stopping` |
+| `PowerState/stopped` | `stopped` |
+| `PowerState/deallocated` | `deallocated` |
+| 其它 / 缺失 | `unknown` |
+
+- 状态随每秒快照下发，界面显示相位与「上次检查时间」。
+- 有电源操作进行中时**不**重复读取（避免与操作竞态），直接返回当前快照。
+
+### FR-2 启动 VM
+
+1. 接口立即返回（不阻塞），后台执行；界面通过快照看到「启动中」。
+2. 先读一次状态：已 `running` 则不调用 `az vm start`，直接进入第 4 步。
+3. 调用 `az vm start --ids <VM 资源 ID>`，等待完成（超时 10 分钟）。
+4. 再次读状态，必须为 `running`；否则报错「启动后 VM 状态为 X，请稍后刷新确认」。
+5. 启动成功后恢复 50022 隧道（`bastion.ensure()`，最多重试 3 次、间隔 10 秒，因为 Windows 起来后 sshd 可能还没就绪）。
+6. 隧道就绪后**沿用现有链路自动恢复 SSH**（`bastion` 的 `ready` 事件 → `handleBastionReady` → 映射监听与防火墙对账），本次不新增恢复逻辑。
+7. `autoStartTunnel` 关闭时不自动恢复隧道，只记日志并提示手动启动。
+
+### FR-3 关闭并释放 VM
+
+1. 接口立即返回，后台执行；界面显示「停止中」。
+2. **先**断开 SSH 链路、停止 50022 隧道、关闭全部远程桌面会话，再调用电源命令（避免隧道退出触发自动重连与日志刷屏）。
+3. 先读状态：已 `deallocated` 则直接结束。
+4. 调用 `az vm deallocate --ids <VM 资源 ID>`，等待完成（超时 10 分钟）。
+5. 再次读状态，必须为 `deallocated` 或 `stopped`；否则报错。
+6. 关机后本机端口映射监听保持绑定（现有设计），连接会被立即拒绝并提示「隧道离线」。
+
+### FR-4 权限自检手顺与首次提醒
+
+程序**不**做自动权限探测（Azure 没有 start/stop 的 dry-run，自动探测存在误判风险）。改为：
+
+- **自检手顺**（界面内可展开 + README）：三条命令 + 每条一句判据。
+
+  1. `az account show --query user.name -o tsv` → 确认当前 `az login` 的账号
+  2. `az role assignment list --assignee <上一步输出> --scope <VM 资源 ID> -o table` → 出现 `Contributor` / `Owner` / `Virtual Machine Contributor` 即具备；只有 `Reader` 则不具备
+  3. `az vm get-instance-view --ids <VM 资源 ID> --query "instanceView.statuses[?starts_with(code,'PowerState/')].code" -o tsv` → 能输出 `PowerState/running` 说明读权限正常（零风险）
+
+- **首次使用提醒**：首次点击「启动 VM」时弹一次说明（需要什么权限、失败会怎样、去哪自检），确认后记入 `localStorage`，之后不再弹；卡片上保留自检入口随时可看。
+- **失败即结论**：权限不足时 `az vm start` / `az vm deallocate` 会立刻失败且 VM 状态不变，因此「点一次就知道」是安全的；此时界面给出可操作提示（缺哪个 action、该授什么角色、或换账号 `az login`）。
+
+### FR-5 电源守卫（保护自动启动隧道）
+
+- 程序启动、以及修改 Bastion 目标配置后自动拉起隧道前，先读一次 VM 电源状态：
+  - `stopped` / `deallocated` / `stopping` → 跳过拉起隧道并记日志，不产生必然失败的隧道重试。
+  - 读状态失败（az 不可用 / 未登录 / 无读权限）→ 记警告后**保持现有行为**继续尝试拉起隧道。
+- 创建主机、连接、测试、打开远程桌面等依赖隧道的入口：VM 已知处于停机状态时直接给出明确错误「VM 当前已关机，请先启动」，而不是让用户看到隧道超时。
+
+### FR-6 错误处理与脱敏
+
+- 判定顺序（对 az 的 stdout + stderr 合并文本，先脱敏再处理）：
+  1. 含稳定错误码 `AuthorizationFailed`（不随语言本地化）→ 权限提示，`authorizationFailed = true`
+  2. az 不存在（`not recognized` / `不是内部或外部命令` / `command not found` / `ENOENT`）→ 提示安装 Azure CLI
+  3. 未登录（`az login` / `not logged in` / `未登录`）→ 提示先登录
+  4. 其它 → 单行、截断到 300 字符的原始错误
+- 任何分支都不得输出未脱敏文本；`lastError` 与日志共用同一份脱敏结果。
+
+---
+
+## 3. 状态机
+
+```text
+            ┌──────────────── refresh() ────────────────┐
+            ▼                                            │
+  unknown ──► running ──deallocate()──► stopping ──► deallocated
+     │          ▲                                          │
+     └─start()──┴─────────── starting ◄───── start() ──────┘
+```
+
+- `operation` 与 `phase` 独立：`operation` 表示用户发起的操作进行中（`start` / `deallocate` / `null`），`phase` 表示 VM 实际（或乐观设置的）电源相位。
+- 同一时刻只允许一个电源操作；重复调用直接拒绝（HTTP 409），不排队。
+- 操作失败时 `operation` 清空，`phase` 保持操作前最后一次读到的值，`lastError` 记录原因。
+
+---
+
+## 4. 接口
+
+| 方法 | 路径 | 行为 | 成功响应 |
+| --- | --- | --- | --- |
+| POST | `/api/bastion/vm/refresh` | 立即读一次电源状态 | `200 { vm }` |
+| POST | `/api/bastion/vm/start` | 触发启动，立即返回 | `202 { ok: true }` |
+| POST | `/api/bastion/vm/deallocate` | 触发关闭并释放，立即返回 | `202 { ok: true }` |
+
+- 未配置 Bastion → `409`；已有电源操作进行中 → `409`。
+- 三个接口都只允许本机访问，写操作校验 `Origin`（沿用现有规则）。
+
+快照 `bastion.vm` 结构：
+
+```ts
+interface VmPowerSnapshot {
+  phase: 'unknown' | 'starting' | 'running' | 'stopping' | 'stopped' | 'deallocated';
+  operation: 'start' | 'deallocate' | null;
+  checkedAt: string | null;
+  lastError: string | null;
+  authorizationFailed: boolean;
+}
+```
+
+---
+
+## 5. 界面
+
+位置：「连接管理 → Azure Bastion」卡片内，50022 隧道区块下方新增「VM 电源」区块。
+
+| 元素 | 要求 |
+| --- | --- |
+| 状态徽章 | 相位 → 文案：`未知` / `启动中` / `运行中` / `停止中` / `已停止（仍计费）` / `已释放`；操作进行中时追加提示 |
+| 上次检查时间 | 相对时间（复用 `formatRelative`） |
+| 启动 VM | 相位为 `stopped` / `deallocated` / `unknown` 且无操作进行中时可用 |
+| 关闭并释放 | **仅**相位为 `running` 且无操作进行中时可用；点击后二次确认，确认文案含破坏性说明 |
+| 刷新状态 | 读取一次电源状态 |
+| 错误提示 | `lastError` 以告警样式展示；`authorizationFailed` 时追加可操作建议 |
+| 权限自检说明 | 可展开，内含三条命令与判据，命令可一键复制 |
+
+---
+
+## 6. 明确不做
+
+- 不做「重启 VM」。
+- 不做「停止但不释放」（`az vm stop`）。
+- 不做自动权限探测按钮（见 C7）。
+- 不做多 VM 切换、不做按 VM 记忆电源状态、不做定时开关机。
+- 不修改本机端口映射监听与内网代理的现有行为（C6）。
+- 不落盘任何电源状态（C5）。
+
+---
+
+## 7. 验收口径
+
+| 级别 | 内容 |
+| --- | --- |
+| 本地可测 | az 参数数组、电源状态解析、错误分类与脱敏、操作状态机（注入假 az）、串行化与忙碌拒绝、电源守卫分支 |
+| 真实环境必须人工验证 | 启动后隧道与 SSH 自动恢复、关闭后隧道 / RDP / SSH 全部断开且不再重连、权限不足时的提示、`az` 返回结构与预期一致 |
+
+真实环境验收清单见 `../manual/vm-power-acceptance-checklist.md`。
