@@ -87,6 +87,9 @@ v0.2 起 TunnelDesk 能在程序内托管 Azure Bastion 的 50022 隧道，并�
 
 - **首次使用提醒**：首次点击「启动 VM」时弹一次说明（需要什么权限、失败会怎样、去哪自检），确认后记入 `localStorage`，之后不再弹；卡片上保留自检入口随时可看。
 - **失败即结论**：权限不足时 `az vm start` / `az vm deallocate` 会立刻失败且 VM 状态不变，因此「点一次就知道」是安全的；此时界面给出可操作提示（缺哪个 action、该授什么角色、或换账号 `az login`）。
+- **账号输入框**：自检说明展开后可填入第一步输出的 Azure 账号，后续命令随之带上该值。账号只保留在当前页面会话（刷新即清空），不写入配置、不下发后端；输入限制为字母、数字、`@`、`.`、`_`、`-` 且不得以 `-` 开头。
+- **复制替换真实值**：命令中显示的 `<VM 资源 ID>` 为占位符，复制时替换为配置中的真实资源 ID。
+- **已验证标记**：启动与释放**都真正执行过** `az` 电源命令并成功后，在浏览器本地存储记录「已验证可开关机」，此后隐藏自检说明、点击「启动 VM」不再弹首次提醒。判定必须以 `lastExecuted` 为准——VM 已处于目标状态而跳过命令的空操作不算验证。任一操作出现 `AuthorizationFailed` 时清除对应标记，自检说明与提醒恢复。
 
 ### FR-5 电源守卫（保护自动启动隧道）
 
@@ -141,6 +144,8 @@ v0.2 起 TunnelDesk 能在程序内托管 Azure Bastion 的 50022 隧道，并�
 interface VmPowerSnapshot {
   phase: 'unknown' | 'starting' | 'running' | 'stopping' | 'stopped' | 'deallocated';
   operation: 'start' | 'deallocate' | null;
+  /** 最近一次操作真正执行过的 az 电源命令；因 VM 已处于目标状态而跳过时为 null。 */
+  lastExecuted: 'start' | 'deallocate' | null;
   checkedAt: string | null;
   lastError: string | null;
   authorizationFailed: boolean;
