@@ -305,3 +305,23 @@ git commit -m "docs: 记录 VM 电源控制的验收清单与使用说明"
 | 读状态失败导致自动隧道行为回归 | 读失败保持现有行为（继续 `ensure()`），只在明确停机时跳过 |
 | 权限不足被误判为其它错误 | 只认稳定错误码 `AuthorizationFailed`，其余走兜底原文 |
 | 敏感值泄漏到日志 / 快照 | 所有 az 文本先 `maskSecrets` 再分类与落日志；单测锁定 |
+
+---
+
+## 实施结果（2026-12-08）
+
+五个任务全部完成：单测 13 文件 / 187 项通过（`vm-power.test.ts` 52 项），`npm run typecheck` 与 `npm run build` 通过，接口与界面已在本地实测。真实环境验收未执行，见 `../manual/vm-power-acceptance-checklist.md`。
+
+### 与计划的偏差
+
+| 偏差 | 原因 |
+| --- | --- |
+| `isVmStopped` 更名为 `isVmStoppedOrStopping` | 该函数对 `stopping` 也返回 true，原名不揭示这层语义（代码审查发现） |
+| 新增 `readPhase(): Promise<VmPowerPhase \| null>`，`refresh()` 基于它实现 | 读状态失败时必须让调用方拿到 `null`，否则会把过期相位当成当前状态，导致隧道被永久跳过（代码审查发现的真实缺陷） |
+| 「az 是否存在」改用 `where.exe` / `which` 探测（`createAzRunner`），并把 `locateAzureCli` 提到 `bastion/command.ts` 供 `BastionManager` 与电源控制共用 | 中文 Windows 下 `cmd.exe` 的本地化提示是 GBK 编码，按 UTF-8 解码后无法匹配文本模式（端到端验证发现的真实缺陷） |
+| 依赖隧道的入口改用「内存已知相位优先、相位未知时才实时读取」 | 避免每次连接 / 测试 / 远程桌面都多一次 `az` 调用；规格 FR-5 原文即为「已知处于停机状态」 |
+| `init()` 不再在「自动启动已关闭」分支额外读取一次电源状态 | 规格未要求；卡片本身提供「刷新状态」 |
+| 「关闭并释放」确认时不再写入首次提醒标记 | 规格 FR-4 的首次提醒绑定「首次点击启动 VM」；释放确认不应静默标记为已读 |
+| `ConfirmDialog` 新增 `confirmVariant` 属性 | 首次使用提醒不是破坏性操作，不应使用危险样式按钮 |
+| 规格 FR-5 / FR-6 相应更新 | 上述偏差同步回规格，保持规格为唯一口径 |
+
