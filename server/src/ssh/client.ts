@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
 import { Client, type ClientChannel, type ConnectConfig } from 'ssh2';
+
+/** 单条远程命令最多缓冲的输出；B 被攻破或脚本异常时不能把 A 的内存吃光。 */
+export const MAX_EXEC_OUTPUT_BYTES = 256 * 1024;
+const TRUNCATED_MARKER = '\n…（输出已截断）';
 
 export interface ExecResult {
   code: number;
@@ -92,9 +97,23 @@ export function connectClient(options: ConnectOptions): Promise<ConnectResult> {
 export function execOnClient(client: Client, command: string, timeoutMs = 15000): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let stream: ClientChannel | null = null;
+    let stdout = '';
+    let stderr = '';
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      // 超时后必须关掉通道，否则远端命令可能继续运行并把输出继续推回来。
+      try {
+        stream?.destroy();
+      } catch {
+        /* already gone */
+      }
       reject(new Error(`命令执行超时（${timeoutMs}ms）`));
     }, timeoutMs);
 
@@ -106,23 +125,47 @@ export function execOnClient(client: Client, command: string, timeoutMs = 15000)
       else resolve(result as ExecResult);
     };
 
-    client.exec(command, (error, stream: ClientChannel) => {
+    const append = (which: 'stdout' | 'stderr', text: string): void => {
+      if (settled || !text) return;
+      if (which === 'stdout') {
+        const remaining = MAX_EXEC_OUTPUT_BYTES - stdout.length;
+        if (remaining > 0) stdout += text.slice(0, remaining);
+        if ((text.length > remaining || remaining <= 0) && !stdoutTruncated) {
+          stdout += TRUNCATED_MARKER;
+          stdoutTruncated = true;
+        }
+      } else {
+        const remaining = MAX_EXEC_OUTPUT_BYTES - stderr.length;
+        if (remaining > 0) stderr += text.slice(0, remaining);
+        if ((text.length > remaining || remaining <= 0) && !stderrTruncated) {
+          stderr += TRUNCATED_MARKER;
+          stderrTruncated = true;
+        }
+      }
+    };
+
+    client.exec(command, (error, channel: ClientChannel) => {
+      if (settled) {
+        try {
+          channel.destroy();
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
       if (error) {
         settle(error);
         return;
       }
-      let stdout = '';
-      let stderr = '';
-      stream.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8');
-      });
-      stream.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-      stream.once('close', (code: number | null) => {
+      stream = channel;
+      channel.on('data', (chunk: Buffer) => append('stdout', stdoutDecoder.write(chunk)));
+      channel.stderr.on('data', (chunk: Buffer) => append('stderr', stderrDecoder.write(chunk)));
+      channel.once('close', (code: number | null) => {
+        append('stdout', stdoutDecoder.end());
+        append('stderr', stderrDecoder.end());
         settle(null, { code: code ?? 0, stdout, stderr });
       });
-      stream.once('error', (streamError: Error) => settle(streamError));
+      channel.once('error', (streamError: Error) => settle(streamError));
     });
   });
 }

@@ -133,6 +133,7 @@ function BastionFields({
           <input
             className="input"
             type="password"
+            autoComplete="off"
             value={value.rdpPassword}
             onChange={(event) => onChange({ rdpPassword: event.target.value })}
             placeholder={hasSavedPassword ? '••••••••' : '可留空'}

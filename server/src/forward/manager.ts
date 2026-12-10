@@ -21,6 +21,7 @@ function emptyRuntime(): MappingRuntime {
     rateIn: 0,
     rateOut: 0,
     lastError: null,
+    suppressed: false,
   };
 }
 
@@ -45,7 +46,6 @@ export class ForwardManager extends EventEmitter {
   private entries = new Map<string, ServerEntry>();
   private stats = new Map<string, MappingRuntime>();
   private chain: Promise<void> = Promise.resolve();
-  private lastMappings: MappingConfig[] = [];
 
   constructor(
     private readonly link: SshLink,
@@ -63,9 +63,18 @@ export class ForwardManager extends EventEmitter {
     return runtime;
   }
 
+  /** 只读取统计，不为非活动映射创建空表项。 */
+  peekRuntime(mappingId: string): MappingRuntime {
+    return this.stats.get(mappingId) ?? emptyRuntime();
+  }
+
+  /** 映射删除或切换到其他主机后清掉累计统计。 */
+  forget(mappingId: string): void {
+    this.stats.delete(mappingId);
+  }
+
   /** Serializes sync operations so quick config changes cannot race. */
   sync(mappings: MappingConfig[]): Promise<void> {
-    this.lastMappings = mappings;
     this.chain = this.chain.then(() => this.apply(mappings)).catch((error: Error) => {
       this.logger.error('forward', `同步监听失败：${error.message}`);
     });
@@ -229,10 +238,5 @@ export class ForwardManager extends EventEmitter {
       entry.server.close(() => resolve());
       setTimeout(resolve, 1500).unref();
     });
-  }
-
-  /** Rebind everything, e.g. after settings changes. */
-  rebind(): Promise<void> {
-    return this.sync(this.lastMappings);
   }
 }

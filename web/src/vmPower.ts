@@ -57,12 +57,22 @@ export function buildSelfCheck(targetResourceId: string | null, account: string)
 }
 
 export interface VerificationRecord {
-  /** 记录绑定的 VM；配置改成另一台 VM 后旧记录自动失效。 */
-  targetResourceId: string;
+  /** 记录绑定的 VM 指纹；不保存完整资源 ID，避免浏览器存储泄露 Azure 标识。 */
+  vmId: string;
   start: boolean;
   deallocate: boolean;
   /** 首次使用提醒已确认；绑定同一台 VM，授权失败后需要重新确认。 */
   acked: boolean;
+}
+
+/** 64 位 FNV-1a：只用于绑定/失效判断，不保存原始 VM 资源 ID。 */
+export function hashVmId(value: string): string {
+  let hash = 0xcbf29ce484222325n;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= BigInt(value.charCodeAt(index));
+    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return hash.toString(16).padStart(16, '0');
 }
 
 /** 序号游标：携带产生结果的服务端进程标识，重启后重新结算。 */
@@ -118,10 +128,25 @@ function readRecord(): VerificationRecord | null {
   const raw = readItem(VERIFIED_KEY);
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as Partial<VerificationRecord>;
-    if (typeof parsed.targetResourceId !== 'string') return null;
+    const parsed = JSON.parse(raw) as Partial<VerificationRecord> & { targetResourceId?: unknown };
+    let vmId = typeof parsed.vmId === 'string' ? parsed.vmId : '';
+    if (!vmId && typeof parsed.targetResourceId === 'string') {
+      // 旧版本把完整资源 ID 存在 localStorage；读到后立即改写为哈希，
+      // 避免继续保留原始值。
+      vmId = hashVmId(parsed.targetResourceId);
+      writeItem(
+        VERIFIED_KEY,
+        JSON.stringify({
+          vmId,
+          start: parsed.start === true,
+          deallocate: parsed.deallocate === true,
+          acked: parsed.acked === true,
+        }),
+      );
+    }
+    if (!vmId) return null;
     return {
-      targetResourceId: parsed.targetResourceId,
+      vmId,
       start: parsed.start === true,
       deallocate: parsed.deallocate === true,
       acked: parsed.acked === true,
@@ -146,10 +171,11 @@ export function resolveVerification(
   if (!completed) return null;
   if (cursor && cursor.bootId === completed.bootId && completed.seq <= cursor.seq) return null;
 
+  const vmId = hashVmId(targetResourceId);
   const base: VerificationRecord =
-    record && record.targetResourceId === targetResourceId
+    record && record.vmId === vmId
       ? { ...record, acked: record.acked === true }
-      : { targetResourceId, start: false, deallocate: false, acked: false };
+      : { vmId, start: false, deallocate: false, acked: false };
 
   if (completed.authorizationFailed) {
     base[completed.action] = false;
@@ -170,6 +196,7 @@ export function useVmPowerVerification(
   targetResourceId: string | null,
 ): VerificationState & { ackNotice: () => void } {
   const [record, setRecord] = useState<VerificationRecord | null>(readRecord);
+  const vmId = targetResourceId ? hashVmId(targetResourceId) : null;
 
   useEffect(() => {
     if (!vm || !targetResourceId) return;
@@ -181,17 +208,17 @@ export function useVmPowerVerification(
   }, [vm?.lastCompleted?.seq, vm?.lastCompleted?.bootId, targetResourceId]);
 
   const ackNotice = useCallback(() => {
-    if (!targetResourceId) return;
+    if (!vmId) return;
     const current = readRecord();
     const base: VerificationRecord =
-      current && current.targetResourceId === targetResourceId
+      current && current.vmId === vmId
         ? { ...current, acked: true }
-        : { targetResourceId, start: false, deallocate: false, acked: true };
+        : { vmId, start: false, deallocate: false, acked: true };
     writeItem(VERIFIED_KEY, JSON.stringify(base));
     setRecord(base);
-  }, [targetResourceId]);
+  }, [vmId]);
 
-  const bound = record && targetResourceId && record.targetResourceId === targetResourceId ? record : null;
+  const bound = record && vmId && record.vmId === vmId ? record : null;
   return {
     start: bound?.start ?? false,
     deallocate: bound?.deallocate ?? false,

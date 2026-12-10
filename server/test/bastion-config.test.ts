@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +7,10 @@ const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-bastion-test-'
 process.env.TUNNELDESK_DATA_DIR = sandbox;
 
 const { ConfigStore, configPath } = await import('../src/config/store.js');
+
+afterAll(() => {
+  fs.rmSync(sandbox, { recursive: true, force: true });
+});
 
 const TARGET =
   '/subscriptions/example-subscription/resourceGroups/rg-demo/providers/Microsoft.Compute/virtualMachines/vm-demo';
@@ -41,7 +45,7 @@ describe('bastion config migration', () => {
     writeConfig({ version: 1, hosts: [legacyHost('host_old')] });
     const store = new ConfigStore();
     const config = await store.load();
-    expect(config.version).toBe(2);
+    expect(config.version).toBe(3);
     expect(config.bastion).toBeNull();
     expect(config.hosts[0]?.connectionType).toBe('ssh');
   });

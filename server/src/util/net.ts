@@ -47,6 +47,23 @@ export function isValidPort(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65535;
 }
 
+/** 控制台只允许绑定回环地址；`--host` 也不能把无认证的 API 暴露到局域网。 */
+export function isLoopbackHost(value: string): boolean {
+  const text = String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
+  return text === '127.0.0.1' || text === 'localhost' || text === '::1';
+}
+
+/** 端口映射的绑定地址必须是 localhost 或合法 IP，避免把主机名交给 DNS 解析。 */
+export function isValidBindAddress(value: string): boolean {
+  const text = String(value ?? '').trim().toLowerCase();
+  if (!text) return false;
+  if (text === 'localhost') return true;
+  return net.isIP(text) !== 0;
+}
+
 export function isValidHostname(value: string): boolean {
   if (!value || value.length > 253) return false;
   if (value === 'localhost' || value === '::1') return true;

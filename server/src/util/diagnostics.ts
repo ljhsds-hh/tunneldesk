@@ -17,7 +17,13 @@ export interface DiagnosticsInput {
  */
 export function buildDiagnosticsReport(input: DiagnosticsInput): { filename: string; body: string } {
   const payload = JSON.parse(JSON.stringify(input.snapshot)) as AppSnapshot;
-  const secrets = [input.dataDir, input.snapshot.host?.keyPath ?? '', ...bastionSecrets(input.bastion)]
+  const hostList = payload.hosts ?? [];
+  const secrets = [
+    input.dataDir,
+    input.snapshot.host?.keyPath ?? '',
+    ...hostList.map((item) => item.keyPath),
+    ...bastionSecrets(input.bastion),
+  ]
     .filter((value): value is string => Boolean(value))
     .sort((a, b) => b.length - a.length);
 
@@ -25,6 +31,8 @@ export function buildDiagnosticsReport(input: DiagnosticsInput): { filename: str
 
   payload.dataDir = '***';
   if (payload.host) payload.host.keyPath = '***';
+  // 多主机列表同样带 keyPath，诊断包是给他人看的，必须一并打码。
+  for (const item of hostList) item.keyPath = '***';
   if (payload.bastion.profile) {
     payload.bastion.profile.name = '***';
     payload.bastion.profile.resourceGroup = '***';

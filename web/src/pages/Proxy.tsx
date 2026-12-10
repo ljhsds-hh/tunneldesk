@@ -181,11 +181,11 @@ export function ProxyPage() {
         description="浏览器或命令行指向本机 HTTP 代理，请求会经 B 的 DNS 与出口发起，能访问只有 B 见得到的内网系统。"
         actions={
           <Button
-            variant={proxy.enabled ? 'secondary' : 'primary'}
+            variant={proxy.enabled && !proxy.runtime.suppressed ? 'secondary' : 'primary'}
             icon={<IconGlobe />}
-            onClick={() => void toggle(!proxy.enabled)}
+            onClick={() => void toggle(proxy.runtime.suppressed ? true : !proxy.enabled)}
           >
-            {proxy.enabled ? '停止代理' : '启用代理'}
+            {!proxy.enabled ? '启用代理' : proxy.runtime.suppressed ? '启动代理' : '停止代理'}
           </Button>
         }
       />
@@ -195,13 +195,23 @@ export function ProxyPage() {
           <div className="proxy-hero__top">
             <div>
               <span className="eyebrow">HTTP PROXY</span>
-              <h2>{proxy.runtime.running ? '代理已就绪' : proxy.enabled ? '等待隧道' : '代理未启用'}</h2>
+              <h2>
+                {proxy.runtime.running
+                  ? '代理已就绪'
+                  : proxy.runtime.suppressed
+                    ? '未随程序启动'
+                    : proxy.enabled
+                      ? '等待隧道'
+                      : '代理未启用'}
+              </h2>
               <p>
                 {proxy.runtime.error
                   ? proxy.runtime.error
                   : proxy.runtime.running
                     ? '监听中，请求按目标地址经 SSH 通道转发到 B'
-                    : '启用后会在本机监听代理端口，隧道恢复时无需重新开启'}
+                    : proxy.runtime.suppressed
+                      ? '开机策略要求不自动启动；点击右上角「启动代理」后开始监听。'
+                      : '启用后会在本机监听代理端口，隧道恢复时无需重新开启'}
               </p>
             </div>
             <Toggle checked={proxy.enabled} onChange={(next) => void toggle(next)} label="启用 HTTP 代理" />

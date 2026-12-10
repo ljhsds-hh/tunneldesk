@@ -7,24 +7,8 @@
     <title>TunnelDesk · 隧道控制台</title>
     <meta name="description" content="TunnelDesk - 端口映射与内网代理控制台" />
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Sans:ital,wght@0,400..700;1,400..700&family=Instrument+Serif:ital@0;1&display=swap"
-      rel="stylesheet"
-    />
-    <script>
-      // Apply the saved theme before the first paint: React mounts later, and
-      // without this a light-theme user sees a dark flash on every reload.
-      try {
-        var savedTheme = localStorage.getItem('tunneldesk-theme');
-        if (savedTheme === 'light' || savedTheme === 'dark') {
-          document.documentElement.dataset.theme = savedTheme;
-        }
-      } catch (error) {
-        /* private mode: keep the default dark theme */
-      }
-    </script>
+    <!-- 主题必须在首屏前应用；独立本地脚本避免 CSP 放宽 inline script。 -->
+    <script src="/theme-boot.js"></script>
   </head>
   <body>
     <div id="root"></div>

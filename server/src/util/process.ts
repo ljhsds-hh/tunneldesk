@@ -1,4 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
+
+/** 与 SSH exec 保持同一上限，避免 az/taskkill 异常输出撑大内存。 */
+const MAX_COMMAND_OUTPUT = 256 * 1024;
+const TRUNCATED_MARKER = '\n…（输出已截断）';
 
 export interface CommandResult {
   code: number;
@@ -62,6 +67,28 @@ export function runCommand(
 
     let stdout = '';
     let stderr = '';
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+    const append = (which: 'stdout' | 'stderr', text: string): void => {
+      if (settled || !text) return;
+      if (which === 'stdout') {
+        const remaining = MAX_COMMAND_OUTPUT - stdout.length;
+        if (remaining > 0) stdout += text.slice(0, remaining);
+        if ((text.length > remaining || remaining <= 0) && !stdoutTruncated) {
+          stdout += TRUNCATED_MARKER;
+          stdoutTruncated = true;
+        }
+      } else {
+        const remaining = MAX_COMMAND_OUTPUT - stderr.length;
+        if (remaining > 0) stderr += text.slice(0, remaining);
+        if ((text.length > remaining || remaining <= 0) && !stderrTruncated) {
+          stderr += TRUNCATED_MARKER;
+          stderrTruncated = true;
+        }
+      }
+    };
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
@@ -69,12 +96,8 @@ export function runCommand(
       reject(new Error(`命令执行超时（${options.timeoutMs ?? 15000}ms）`));
     }, options.timeoutMs ?? 15000);
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-    });
+    child.stdout?.on('data', (chunk: Buffer) => append('stdout', stdoutDecoder.write(chunk)));
+    child.stderr?.on('data', (chunk: Buffer) => append('stderr', stderrDecoder.write(chunk)));
     child.once('error', (error) => {
       if (settled) return;
       settled = true;
@@ -83,6 +106,8 @@ export function runCommand(
     });
     child.once('close', (code) => {
       if (settled) return;
+      append('stdout', stdoutDecoder.end());
+      append('stderr', stderrDecoder.end());
       settled = true;
       clearTimeout(timer);
       resolve({ code: code ?? -1, stdout, stderr });

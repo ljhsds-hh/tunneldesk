@@ -22,6 +22,7 @@ function emptyRuntime(): ProxyRuntime {
     bytesOut: 0,
     rateIn: 0,
     rateOut: 0,
+    suppressed: false,
   };
 }
 
@@ -55,6 +56,8 @@ export class HttpProxyServer extends EventEmitter {
   private settings: ProxySettings;
   private logSeq = 0;
   private sockets = new Set<net.Socket>();
+  /** 开关/端口快速切换时串行执行，避免 start/stop 交错。 */
+  private applyChain: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly link: SshLink,
@@ -69,21 +72,26 @@ export class HttpProxyServer extends EventEmitter {
     return this.settings;
   }
 
-  async apply(settings: ProxySettings): Promise<void> {
-    const previous = this.settings;
-    this.settings = settings;
-    const needsRestart =
-      this.server !== null &&
-      (previous.port !== settings.port ||
-        previous.bindAddress !== settings.bindAddress ||
-        previous.allowLan !== settings.allowLan);
-    if (!settings.enabled) {
-      await this.stop();
-      return;
-    }
-    if (this.server && !needsRestart) return;
-    if (this.server && needsRestart) await this.stop();
-    await this.start();
+  apply(settings: ProxySettings): Promise<void> {
+    const run = async (): Promise<void> => {
+      const previous = this.settings;
+      this.settings = settings;
+      const needsRestart =
+        this.server !== null &&
+        (previous.port !== settings.port ||
+          previous.bindAddress !== settings.bindAddress ||
+          previous.allowLan !== settings.allowLan);
+      if (!settings.enabled) {
+        await this.stop();
+        return;
+      }
+      if (this.server && !needsRestart) return;
+      if (this.server && needsRestart) await this.stop();
+      await this.start();
+    };
+    const task = this.applyChain.then(run, run);
+    this.applyChain = task.catch(() => undefined);
+    return task;
   }
 
   async start(): Promise<void> {
@@ -117,6 +125,7 @@ export class HttpProxyServer extends EventEmitter {
       this.server = server;
       this.runtime.running = true;
       this.runtime.error = null;
+      this.runtime.suppressed = false;
       this.logger.info('proxy', `HTTP 代理已启动 ${bindAddress}:${port}`);
       this.emit('change');
     } catch (error) {
@@ -134,6 +143,9 @@ export class HttpProxyServer extends EventEmitter {
     this.sockets.clear();
     this.runtime.running = false;
     this.runtime.activeConnections = 0;
+    // 主动停止/关闭开关后不应继续展示上一次启动失败的错误。
+    this.runtime.error = null;
+    this.runtime.suppressed = false;
     if (server) {
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
@@ -141,6 +153,19 @@ export class HttpProxyServer extends EventEmitter {
       });
       this.logger.info('proxy', 'HTTP 代理已停止');
     }
+    this.emit('change');
+  }
+
+  /**
+   * 配置为「已启用」但开机策略要求不自动启动：只标记状态，不监听端口。
+   * 用户在任何入口手动启动（apply → start）后标记自动清除。
+   */
+  suspendForBoot(): void {
+    if (this.server) return;
+    this.runtime.running = false;
+    this.runtime.error = null;
+    this.runtime.suppressed = true;
+    this.logger.info('proxy', '代理已启用，但开机策略要求不自动启动，等待手动启动');
     this.emit('change');
   }
 
@@ -168,6 +193,12 @@ export class HttpProxyServer extends EventEmitter {
       clearTimeout(timer);
       client.removeListener('data', onData);
       const header = buffer.subarray(0, headerEnd).toString('latin1');
+      // 拒绝裸 LF/CR 等控制字符：手工解析的头会被原样转发，否则可能形成
+      // 头注入。允许 HTAB（0x09），其余控制字符一律视为非法请求。
+      if (header.split('\r\n').some((line) => /[\u0000-\u0008\u000a-\u001f\u007f]/.test(line))) {
+        this.reject(client, 400, '请求头包含非法控制字符');
+        return;
+      }
       const rest = buffer.subarray(headerEnd + 4);
       void this.dispatch(client, header, rest);
     };
@@ -200,7 +231,10 @@ export class HttpProxyServer extends EventEmitter {
         }
         this.runtime.totalRequests += 1;
         client.write('HTTP/1.1 200 Connection Established\r\nProxy-Agent: TunnelDesk\r\n\r\n');
-        this.bridge(client, channel, { method, target, started, settledBytes: 0 });
+        // CONNECT 头之后同一包里可能已经带着 TLS ClientHello；丢弃它会让
+        // 握手超时，必须在挂 pipe 之前先写进通道。
+        if (rest.length > 0) channel.write(rest);
+        this.bridge(client, channel, { method, target, started, settledBytes: rest.length });
       } catch (error) {
         this.record({
           method,
@@ -278,21 +312,21 @@ export class HttpProxyServer extends EventEmitter {
     channel: Channel,
     meta: { method: string; target: string; started: number; settledBytes: number },
   ): void {
-    let bytesUp = meta.settledBytes;
     let bytesDown = 0;
     let status: number | null = null;
+    let head = '';
     let finished = false;
 
     this.runtime.activeConnections += 1;
+    // 已写入通道的请求头/首包也属于上行流量；后续在 data 事件里实时累计，
+    // 这样长连接下载期间概览页面的吞吐不会一直显示 0。
+    this.runtime.bytesOut += meta.settledBytes;
     this.sockets.add(client);
 
     const finish = (error?: string) => {
       if (finished) return;
       finished = true;
       this.runtime.activeConnections = Math.max(0, this.runtime.activeConnections - 1);
-      // Same convention as port mappings: in = arriving at A (下行).
-      this.runtime.bytesIn += bytesDown;
-      this.runtime.bytesOut += bytesUp;
       this.record({
         method: meta.method,
         target: meta.target,
@@ -307,14 +341,15 @@ export class HttpProxyServer extends EventEmitter {
     };
 
     client.on('data', (chunk: Buffer) => {
-      bytesUp += chunk.length;
+      this.runtime.bytesOut += chunk.length;
     });
     channel.on('data', (chunk: Buffer) => {
       bytesDown += chunk.length;
-      if (status === null && isHttpResponse(chunk)) {
-        const match = chunk
-          .toString('latin1', 0, Math.min(chunk.length, 64))
-          .match(/^HTTP\/\d\.\d (\d{3})/);
+      this.runtime.bytesIn += chunk.length;
+      // 状态行可能被拆到多个 TCP 包；先累积头部再匹配，避免日志里状态丢失。
+      if (status === null && head.length < 64) {
+        head += chunk.toString('latin1', 0, Math.min(chunk.length, 64 - head.length));
+        const match = head.match(/^HTTP\/\d\.\d (\d{3})/);
         if (match) status = Number(match[1]);
       }
     });
@@ -338,12 +373,14 @@ export class HttpProxyServer extends EventEmitter {
   private record(entry: Omit<ProxyLogEntry, 'id' | 'at'>): void {
     // Request lines and tunnel errors come from untrusted traffic; bound them
     // so the in-memory list (and therefore every SSE frame) stays small.
+    // CONNECT 目标里如果带 user:pass@，日志/诊断包不能保留这段凭据。
+    const target = toSingleLine(entry.target).replace(/^[^/@\s]+@/, '');
     const record: ProxyLogEntry = {
       id: ++this.logSeq,
       at: new Date().toISOString(),
       ...entry,
       method: clampText(toSingleLine(entry.method), 16),
-      target: clampText(toSingleLine(entry.target), 200),
+      target: clampText(target, 200),
       error: entry.error ? clampText(toSingleLine(entry.error), 200) : undefined,
     };
     this.logs.unshift(record);
@@ -447,16 +484,6 @@ export class HttpProxyServer extends EventEmitter {
       });
     });
   }
-}
-
-function isHttpResponse(chunk: Buffer): boolean {
-  return (
-    chunk.length >= 5 &&
-    chunk[0] === 0x48 &&
-    chunk[1] === 0x54 &&
-    chunk[2] === 0x54 &&
-    chunk[3] === 0x50
-  );
 }
 
 function statusText(status: number): string {

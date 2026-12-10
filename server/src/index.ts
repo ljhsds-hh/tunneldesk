@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { App } from './app.js';
 import { startConsoleServer } from './api/server.js';
+import { isLoopbackHost } from './util/net.js';
 import { APP_VERSION } from './version.js';
 
 interface CliOptions {
@@ -20,18 +21,27 @@ function parseArgs(argv: string[]): CliOptions {
     } else if (arg === '--open') {
       options.open = true;
     } else if (arg === '--host') {
-      options.host = argv[++i] ?? options.host;
+      // 允许 [::1] 写法，但存储时去掉方括号供 listen() 使用。
+      options.host = (argv[++i] ?? options.host).replace(/^\[|\]$/g, '');
     }
   }
   return options;
 }
 
 const options = parseArgs(process.argv.slice(2));
+if (!isLoopbackHost(options.host)) {
+  console.error(
+    `[TunnelDesk] 控制台只允许监听回环地址（127.0.0.1 / ::1 / localhost），拒绝 --host ${options.host}`,
+  );
+  process.exit(1);
+}
+
 const app = new App();
 
 await app.init();
 const server = await startConsoleServer(app, { port: options.port, host: options.host });
-const url = `http://127.0.0.1:${options.port}`;
+const displayHost = options.host.includes(':') ? `[${options.host}]` : options.host;
+const url = `http://${displayHost}:${options.port}`;
 
 app.logger.info('console', `TunnelDesk v${APP_VERSION} 控制台已启动：${url}`);
 app.logger.info('config', `配置目录：${app.dataDir()}`);

@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +7,10 @@ const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-test-'));
 process.env.TUNNELDESK_DATA_DIR = sandbox;
 
 const { ConfigStore, configPath } = await import('../src/config/store.js');
+
+afterAll(() => {
+  fs.rmSync(sandbox, { recursive: true, force: true });
+});
 const {
   normalizeGroupName,
   normalizeGroupOrder,
@@ -44,6 +48,7 @@ describe('ConfigStore', () => {
         enabled: true,
         autoStart: true,
         syncFirewall: true,
+        allowLanAccess: false,
         group: ' 数据库 ',
         createdAt: '2026-01-01T00:00:00.000Z',
         updatedAt: '2026-01-01T00:00:00.000Z',
@@ -123,6 +128,66 @@ describe('ConfigStore', () => {
     expect(config.mappings[0]?.group).toBe('');
     expect(config.mappingGroupOrder).toEqual([]);
   });
+
+  it('keeps the legacy auto-start behaviour when migrating an old config', async () => {
+    fs.writeFileSync(
+      configPath(),
+      JSON.stringify({
+        version: 2,
+        hosts: [],
+        mappings: [],
+        proxy: {
+          enabled: true,
+          bindAddress: '127.0.0.1',
+          port: 8888,
+          allowLan: false,
+          logLimit: 200,
+          routingMode: 'all',
+          whitelist: [],
+        },
+        settings: {
+          theme: 'dark',
+          startProxyOnBoot: false,
+          startMappingsOnBoot: true,
+          reconnect: true,
+        },
+      }),
+    );
+
+    const store = new ConfigStore();
+    const config = await store.load();
+    expect(config.version).toBe(3);
+    // 旧版本的「开机策略」字段只是占位；升级后按旧行为随程序启动。
+    expect(config.settings.startProxyOnBoot).toBe(true);
+    expect(config.settings.startMappingsOnBoot).toBe(true);
+  });
+
+  it('leaves memory untouched when a mutator throws', async () => {
+    const store = new ConfigStore();
+    await store.load();
+    const before = store.get().proxy.port;
+    await expect(
+      store.update(() => {
+        throw new Error('boom');
+      }),
+    ).rejects.toThrow('boom');
+    expect(store.get().proxy.port).toBe(before);
+  });
+
+  it('serializes concurrent updates so neither is lost', async () => {
+    const store = new ConfigStore();
+    await store.load();
+    const base = store.get().proxy.port;
+    await Promise.all([
+      store.update((draft) => {
+        draft.proxy.port = base + 1;
+      }),
+      store.update((draft) => {
+        draft.proxy.port = base + 2;
+      }),
+    ]);
+    expect(store.get().proxy.port).toBe(base + 2);
+  });
 });
 
 describe('mapping groups', () => {
@@ -138,6 +203,7 @@ describe('mapping groups', () => {
       enabled: true,
       autoStart: true,
       syncFirewall: true,
+      allowLanAccess: false,
       group,
       createdAt: '2026-01-01T00:00:00.000Z',
       updatedAt: '2026-01-01T00:00:00.000Z',

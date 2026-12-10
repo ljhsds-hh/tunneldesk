@@ -179,8 +179,10 @@ export class BastionManager extends EventEmitter {
     this.lastError = null;
     this.restartAttempt = 0;
     this.portOwner = null;
-    if (tunnel) await tunnel.stop();
-    this.options.logger.info('bastion', '50022 隧道已停止');
+    if (tunnel) {
+      await tunnel.stop();
+      this.options.logger.info('bastion', '50022 隧道已停止');
+    }
     this.emit('change');
   }
 

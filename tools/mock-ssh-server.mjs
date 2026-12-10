@@ -17,7 +17,7 @@ const portArg = process.argv.indexOf('--port');
 const PORT = portArg > -1 ? Number(process.argv[portArg + 1]) : 2222;
 const hostKeys = [utils.generateKeyPairSync('rsa', { bits: 2048 }).private];
 
-/** @type {Map<string, { directions: Set<string>, port: number | null }>} ruleName -> rule */
+/** @type {Map<string, { directions: Set<string>, port: number | null, remote: string }>} ruleName -> rule */
 const rules = new Map();
 
 function decodeCommand(command) {
@@ -45,7 +45,7 @@ function handleExec(command) {
     const lines = [];
     for (const [name, entry] of rules) {
       for (const direction of entry.directions) {
-        lines.push(`${name}|${direction}|True|TCP|${entry.port ?? 'Any'}`);
+        lines.push(`${name}|${direction}|True|TCP|${entry.port ?? 'Any'}|${entry.remote}`);
       }
     }
     return [`${lines.join('\r\n')}\r\n`, 0];
@@ -54,7 +54,10 @@ function handleExec(command) {
   if (script.includes('Remove-NetFirewallRule') && script.includes('New-NetFirewallRule')) {
     const portMatch = script.match(/-LocalPort\s+(\d+)/);
     const port = portMatch ? Number(portMatch[1]) : null;
-    for (const name of unique) rules.set(name, { directions: new Set(['Inbound', 'Outbound']), port });
+    const remote = /-RemoteAddress\s+Any\b/.test(script) ? 'Any' : '127.0.0.1,::1';
+    for (const name of unique) {
+      rules.set(name, { directions: new Set(['Inbound', 'Outbound']), port, remote });
+    }
     return ['RULE_OK\n', 0];
   }
 

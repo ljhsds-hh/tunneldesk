@@ -11,15 +11,16 @@ import type {
   HostConfig,
   HostPublicConfig,
   MappingConfig,
+  MappingRuntime,
   ProxySettings,
   VmPowerPhase,
   VmPowerSnapshot,
 } from './types.js';
-import { ConfigStore, clampPort, defaultConfig, ensureAppDirs, sanitizeProxy } from './config/store.js';
+import { ConfigStore, clampPort, defaultConfig, ensureAppDirs, sanitizeProxy, sanitizeSettings } from './config/store.js';
 import { Logger } from './util/logger.js';
 import { summarizeError } from './util/text.js';
 import { appDataDir, keysDir, newId } from './util/paths.js';
-import { isPortFree, isValidHostname, isValidPort } from './util/net.js';
+import { isPortFree, isValidBindAddress, isValidHostname, isValidPort } from './util/net.js';
 import { SshLink } from './ssh/link.js';
 import { connectClient, execOnClient, powershell } from './ssh/client.js';
 import { provisionHost, verifyKeyLogin } from './ssh/provision.js';
@@ -88,6 +89,8 @@ export interface MappingInput {
   enabled?: boolean;
   syncFirewall?: boolean;
   autoStart?: boolean;
+  /** 显式允许 B 侧防火墙对局域网放行目标端口；默认 false。 */
+  allowLanAccess?: boolean;
   group?: string;
 }
 
@@ -132,12 +135,16 @@ export class App extends EventEmitter {
 
   private ticker: NodeJS.Timeout | null = null;
   private firewallTimer: NodeJS.Timeout | null = null;
+  private firewallSyncRunning = false;
+  private firewallSyncQueued = false;
   private firewallChain: Promise<unknown> = Promise.resolve();
   private previous = new Map<string, { bytesIn: number; bytesOut: number }>();
   private previousProxy = { bytesIn: 0, bytesOut: 0 };
   private rates = new Map<string, { rateIn: number; rateOut: number }>();
   private proxyRate = { rateIn: 0, rateOut: 0 };
   private frameCache: { at: number; body: string } | null = null;
+  /** 被开机策略抑制、等待手动启动的映射；不在其中但已启用的映射会立即监听。 */
+  private suppressedMappings = new Set<string>();
 
   constructor() {
     super();
@@ -163,15 +170,19 @@ export class App extends EventEmitter {
       afterRunning: () => this.restoreBastionTunnel(),
     });
 
-    this.link.on('state', () => this.emit('change'));
+    this.link.on('state', () => this.notifyChange());
     this.link.on('online', () => {
       void this.handleOnline();
     });
-    this.bastion.on('change', () => this.emit('change'));
-    this.vmPower.on('change', () => this.emit('change'));
+    this.store.on('change', () => this.notifyChange());
+    this.forward.on('change', () => this.notifyChange());
+    this.proxy.on('change', () => this.notifyChange());
+    this.bastion.on('change', () => this.notifyChange());
+    this.vmPower.on('change', () => this.notifyChange());
     this.bastion.on('down', () => {
-      // 隧道不可用时暂停 SSH 自动重连，避免对 127.0.0.1:50022 的必然失败重试。
-      this.link.setAutoReconnect(false);
+      // 只有当前确实使用 Bastion 时，50022 隧道不可用才意味着 SSH 也必然失败；
+      // 直连 SSH 期间 50022 只是给远程桌面/旧配置用的，不能连累 SSH 自动重连。
+      if (this.activeHostUsesBastion()) this.link.setAutoReconnect(false);
     });
     this.bastion.on('ready', () => {
       void this.handleBastionReady();
@@ -184,10 +195,17 @@ export class App extends EventEmitter {
     cleanRdpDir(path.join(appDataDir(), 'rdp'));
     const config = await this.store.load();
     this.link.setAutoReconnect(config.settings.reconnect);
-    await this.forward.sync(config.mappings);
+    this.applyBootPolicy(config);
+    await this.syncForward();
 
     if (config.proxy.enabled) {
-      await this.proxy.apply(config.proxy);
+      if (config.settings.startProxyOnBoot) {
+        await this.proxy.apply(config.proxy);
+      } else {
+        // 配置仍是「已启用」，但开机策略要求不自动启动：只标记状态，
+        // 保留用户的开关，等他在界面上手动启动。
+        this.proxy.suspendForBoot();
+      }
     }
 
     const host = this.store.getActiveHost();
@@ -219,9 +237,40 @@ export class App extends EventEmitter {
     this.firewallTimer.unref();
   }
 
+  /**
+   * 配置或运行时状态发生变化：立即作废快照缓存，并给 SSE 订阅者推一帧，
+   * 界面不必等到下一秒的 tick 才能看到结果。
+   */
+  private notifyChange(): void {
+    this.frameCache = null;
+    this.emit('change');
+    this.emit('tick', Date.now());
+  }
+
+  /**
+   * 开机策略：决定哪些已启用的映射不在本次运行中自动监听。
+   * 按全部主机计算，切换主机后同一策略继续生效；手动启动一次即解除。
+   */
+  private applyBootPolicy(config: AppConfig): void {
+    this.suppressedMappings.clear();
+    for (const mapping of config.mappings) {
+      if (!mapping.enabled) continue;
+      if (!config.settings.startMappingsOnBoot || !mapping.autoStart) {
+        this.suppressedMappings.add(mapping.id);
+      }
+    }
+    if (this.suppressedMappings.size > 0) {
+      this.logger.info(
+        'app',
+        `${this.suppressedMappings.size} 条映射按开机策略保持未启动，可在「端口映射」手动启动`,
+      );
+    }
+  }
+
   async shutdown(): Promise<void> {
     if (this.ticker) clearInterval(this.ticker);
     if (this.firewallTimer) clearInterval(this.firewallTimer);
+    this.firewallSyncQueued = false;
     this.vmPower.cancel();
     this.link.disconnect();
     await this.bastion.shutdown();
@@ -233,10 +282,13 @@ export class App extends EventEmitter {
   snapshot(): AppSnapshot {
     const config = this.store.get();
     const host = this.store.getHost(config.activeHostId);
-    const mappings = config.mappings.map((mapping) => ({
+    // 单活动主机语义：只把当前主机的映射暴露给 UI/SSE。其他主机的映射保留在
+    // 配置里，但不能被误当成当前链路的监听，更不能被防火墙对账带到当前主机。
+    const mappings = mappingsForActiveHost(config).map((mapping) => ({
       ...mapping,
       runtime: {
-        ...this.forward.runtimeFor(mapping.id),
+        ...this.forward.peekRuntime(mapping.id),
+        suppressed: this.suppressedMappings.has(mapping.id),
         rateIn: this.rates.get(mapping.id)?.rateIn ?? 0,
         rateOut: this.rates.get(mapping.id)?.rateOut ?? 0,
       },
@@ -249,9 +301,11 @@ export class App extends EventEmitter {
       settings: config.settings,
       link: { ...this.link.info(), hostLabel: host?.name ?? null },
       host: host ? publicHost(host) : null,
+      hosts: config.hosts.map(publicHost),
+      activeHostId: config.activeHostId,
       bastion: { ...this.bastion.snapshot(), vm: this.vmPower.snapshot() },
       mappings,
-      mappingGroupOrder: config.mappingGroupOrder,
+      mappingGroupOrder: normalizeGroupOrder(config.mappingGroupOrder, mappings),
       proxy: {
         ...config.proxy,
         runtime: {
@@ -301,6 +355,45 @@ export class App extends EventEmitter {
     return this.store.get();
   }
 
+  /** 当前活动主机是否走 Azure Bastion。 */
+  private activeHostUsesBastion(): boolean {
+    return this.store.getActiveHost()?.connectionType === 'azure-bastion';
+  }
+
+  /** 当前活动主机名下的映射（兼容旧配置里没有 hostId 的记录）。 */
+  private activeMappings(): MappingConfig[] {
+    return mappingsForActiveHost(this.store.get());
+  }
+
+  private mappingIsActive(mapping: Pick<MappingConfig, 'hostId'>): boolean {
+    return mappingBelongsToActiveHost(mapping, this.store.get().activeHostId);
+  }
+
+  /**
+   * 同步转发监听，并清掉非活动主机映射的运行时统计。
+   * 没有这一步时，切换主机会让旧映射继续通过新链路转发，甚至把防火墙规则
+   * 下发到错误的主机。被开机策略抑制的映射不参与监听。
+   */
+  private async syncForward(): Promise<void> {
+    const active = this.activeMappings();
+    const activeIds = new Set(active.map((mapping) => mapping.id));
+    await this.forward.sync(active.filter((mapping) => !this.suppressedMappings.has(mapping.id)));
+    const known = this.store.get().mappings;
+    for (const mapping of known) {
+      if (!activeIds.has(mapping.id)) this.forward.forget(mapping.id);
+    }
+    // 只清理已经不存在的映射；其他主机的抑制标记要保留到切换过去之后。
+    const knownIds = new Set(known.map((mapping) => mapping.id));
+    for (const id of this.suppressedMappings) {
+      if (!knownIds.has(id)) this.suppressedMappings.delete(id);
+    }
+  }
+
+  /** 活动主机不再是 Bastion 时，50022 隧道没有继续存在的理由。 */
+  private async stopUnusedBastionTunnel(): Promise<void> {
+    if (!this.activeHostUsesBastion()) await this.bastion.stop();
+  }
+
   // ---------------------------------------------------------------- hosts
 
   async setupHost(input: SetupHostInput): Promise<HostPublicConfig> {
@@ -333,6 +426,9 @@ export class App extends EventEmitter {
     } else {
       if (!isValidHostname(host)) throw new AppError('主机地址不合法');
     }
+
+    const displayName = (String(input.name ?? '').trim() || host).slice(0, 80);
+    if ((input.name ?? '').trim().length > 80) throw new AppError('主机名称过长（最多 80 个字符）');
 
     if (
       this.store.get().hosts.some(
@@ -372,7 +468,7 @@ export class App extends EventEmitter {
       }
       record = {
         id,
-        name: (input.name ?? host).trim() || host,
+        name: displayName,
         connectionType,
         host,
         port,
@@ -390,7 +486,7 @@ export class App extends EventEmitter {
       try {
         provisioned = await provisionHost({
           id,
-          name: input.name ?? host,
+          name: displayName,
           host,
           port,
           username,
@@ -402,7 +498,7 @@ export class App extends EventEmitter {
       }
       record = {
         id,
-        name: (input.name ?? host).trim() || host,
+        name: displayName,
         connectionType,
         host,
         port,
@@ -422,6 +518,9 @@ export class App extends EventEmitter {
     });
 
     this.logger.info('host', `密钥登录已配置完成：${record.name}`);
+    this.firewall.reset();
+    await this.syncForward();
+    await this.stopUnusedBastionTunnel();
     this.link.disconnect();
     this.link.setAutoReconnect(this.store.get().settings.reconnect);
     await this.link.connect(record).catch((error: Error) => {
@@ -438,6 +537,8 @@ export class App extends EventEmitter {
     await this.store.update((draft) => {
       draft.activeHostId = id;
     });
+    await this.syncForward();
+    await this.stopUnusedBastionTunnel();
     this.logger.info('host', `已切换到主机 ${host.name}（${host.username}@${host.host}:${host.port}）`);
     await this.prepareBastion(host);
     this.link.setAutoReconnect(this.store.get().settings.reconnect);
@@ -459,7 +560,11 @@ export class App extends EventEmitter {
       port = BASTION_LOCAL_PORT;
     } else {
       if (input.host !== undefined) host = String(input.host).trim();
-      if (input.port !== undefined) port = clampPort(input.port, existing.port);
+      if (input.port !== undefined) {
+        const candidate = Number(input.port);
+        if (!isValidPort(candidate)) throw new AppError('SSH 端口不合法');
+        port = candidate;
+      }
       if (!isValidHostname(host)) throw new AppError('主机地址不合法');
       if (!isValidPort(port)) throw new AppError('SSH 端口不合法');
     }
@@ -486,28 +591,46 @@ export class App extends EventEmitter {
       record.port = port;
       record.updatedAt = new Date().toISOString();
     });
-    this.emit('change');
+    this.notifyChange();
+    this.logger.info(
+      'host',
+      `已更新主机 ${existing.name}：${input.connectionType === 'azure-bastion' ? 'Azure Bastion' : 'SSH 直连'}（${host}:${port}）`,
+    );
 
     if (!wasActive) return;
+    // 从 Bastion 切回 SSH 时，旧 50022 隧道没有继续存在的理由；
+    // 但直连 SSH 期间修改 Bastion 配置不应再误断 SSH。
+    await this.stopUnusedBastionTunnel();
     const updated = this.store.getHost(id);
     if (!updated) return;
     try {
       await this.prepareBastion(updated);
+      this.link.setAutoReconnect(this.store.get().settings.reconnect);
     } catch (error) {
-      this.logger.warn('host', `连接方式已切换，但隧道未就绪：${summarizeError(error)}`);
-      return;
+      throw new AppError(
+        `连接方式已保存，但隧道未就绪：${summarizeError(error, 300)}`,
+        502,
+      );
     }
-    await this.link.connect(updated).catch(() => undefined);
+    await this.link.connect(updated).catch((error: Error) => {
+      this.logger.warn('host', `连接方式更新后连接失败：${summarizeError(error)}`);
+    });
   }
 
   async renameHost(id: string, name: string): Promise<void> {
-    if (!name.trim()) throw new AppError('名称不能为空');
+    const next = name.trim();
+    if (!next) throw new AppError('名称不能为空');
+    if (next.length > 80) throw new AppError('名称过长（最多 80 个字符）');
+    const before = this.store.getHost(id)?.name ?? '';
     await this.store.update((draft) => {
       const host = draft.hosts.find((item) => item.id === id);
       if (!host) throw new AppError('主机不存在', 404);
-      host.name = name.trim();
+      host.name = next;
       host.updatedAt = new Date().toISOString();
     });
+    if (before && before !== next) {
+      this.logger.info('host', `主机「${before}」已重命名为「${next}」`);
+    }
   }
 
   /**
@@ -550,12 +673,17 @@ export class App extends EventEmitter {
       if (draft.activeHostId === id) draft.activeHostId = draft.hosts[0]?.id ?? null;
     });
     this.firewall.reset();
-    await this.forward.sync(this.store.get().mappings);
+    await this.syncForward();
+    for (const mapping of ownedMappings) {
+      this.forward.forget(mapping.id);
+      this.suppressedMappings.delete(mapping.id);
+    }
+    await this.stopUnusedBastionTunnel();
     this.logger.info(
       'host',
       `已删除主机 ${host.name}${ownedMappings.length > 0 ? `，同时删除 ${ownedMappings.length} 条映射` : ''}`,
     );
-    this.emit('change');
+    this.notifyChange();
     return { mappingsRemoved: ownedMappings.length, rulesCleaned, cleanupNote };
   }
 
@@ -629,7 +757,7 @@ export class App extends EventEmitter {
       record.updatedAt = new Date().toISOString();
     });
     this.logger.info('ssh', `已确认主机 ${host.name} 的新指纹 ${mismatch.actual}`);
-    this.emit('change');
+    this.notifyChange();
 
     const updated = this.store.getHost(id);
     if (updated) {
@@ -721,7 +849,7 @@ export class App extends EventEmitter {
       record.updatedAt = new Date().toISOString();
     });
     this.logger.info('host', `已重新导入主机 ${host.name} 的私钥`);
-    this.emit('change');
+    this.notifyChange();
 
     const updated = this.store.getHost(id);
     if (updated && this.store.get().activeHostId === id) {
@@ -780,7 +908,9 @@ export class App extends EventEmitter {
     };
 
     if (targetChanged) {
-      this.link.disconnect();
+      // 只有当前 SSH 确实跑在 50022 上时才需要断开；直连 SSH 期间改
+      // Bastion 配置不应把无关连接踢掉。
+      if (this.activeHostUsesBastion()) this.link.disconnect();
       await this.bastion.stopAll();
       // 目标 VM 变了：旧 VM 的电源状态、错误与完成记录全部作废。
       this.vmPower.reset();
@@ -789,7 +919,13 @@ export class App extends EventEmitter {
     await this.store.update((draft) => {
       draft.bastion = profile;
     });
-    this.emit('change');
+    this.notifyChange();
+    this.logger.info(
+      'bastion',
+      targetChanged
+        ? 'Azure Bastion 配置已更新（目标变更，旧隧道与远程桌面已停止）'
+        : 'Azure Bastion 配置已更新',
+    );
 
     if (targetChanged) {
       const host = this.store.getActiveHost();
@@ -804,7 +940,7 @@ export class App extends EventEmitter {
 
   async resetBastion(): Promise<void> {
     if (!this.store.get().bastion) throw new AppError('尚未配置 Azure Bastion', 404);
-    this.link.disconnect();
+    if (this.activeHostUsesBastion()) this.link.disconnect();
     await this.bastion.stopAll();
     this.vmPower.reset();
     cleanRdpDir(path.join(appDataDir(), 'rdp'));
@@ -812,7 +948,7 @@ export class App extends EventEmitter {
       draft.bastion = null;
     });
     this.logger.info('bastion', 'Azure Bastion 配置已重置');
-    this.emit('change');
+    this.notifyChange();
   }
 
   async startBastionTunnel(): Promise<void> {
@@ -826,14 +962,15 @@ export class App extends EventEmitter {
   }
 
   async stopBastionTunnel(): Promise<void> {
-    this.link.disconnect();
+    // 停 50022 只影响正在使用它的 Bastion 主机；直连 SSH 不应被一起断开。
+    if (this.activeHostUsesBastion()) this.link.disconnect();
     await this.bastion.stop();
   }
 
   async killBastionPortOwner(): Promise<void> {
     if (!this.store.get().bastion) throw new AppError('尚未配置 Azure Bastion', 409);
     await this.assertVmRunning();
-    this.link.disconnect();
+    if (this.activeHostUsesBastion()) this.link.disconnect();
     try {
       await this.bastion.killPortOwner();
     } catch (error) {
@@ -967,14 +1104,18 @@ export class App extends EventEmitter {
     const config = this.store.get();
     const localPort = clampPort(input.localPort, 0);
     const targetPort = clampPort(input.targetPort, 0);
-    const bindAddress = input.bindAddress ?? '127.0.0.1';
+    const bindAddress = String(input.bindAddress ?? '127.0.0.1').trim();
     const targetHost = String(input.targetHost ?? '').trim() || '127.0.0.1';
     const hostId = input.hostId || config.activeHostId || '';
 
     if (!hostId || !config.hosts.some((host) => host.id === hostId)) throw new AppError('请选择目标主机');
+    if (hostId !== config.activeHostId) throw new AppError('只能为当前活动主机创建映射');
     if (!isValidPort(localPort)) throw new AppError('本地端口不合法');
     if (!isValidPort(targetPort)) throw new AppError('目标端口不合法');
+    if (!isValidBindAddress(bindAddress)) throw new AppError('本地绑定地址不合法');
     if (!isValidHostname(targetHost)) throw new AppError('目标地址不合法');
+    const requestedName = String(input.name ?? '').trim();
+    if (requestedName.length > 80) throw new AppError('映射名称过长（最多 80 个字符）');
     if (
       config.mappings.some(
         (mapping) => mapping.localPort === localPort && mapping.bindAddress === bindAddress,
@@ -989,7 +1130,7 @@ export class App extends EventEmitter {
     const now = new Date().toISOString();
     const mapping: MappingConfig = {
       id: newId('map'),
-      name: (input.name ?? '').trim() || `${targetHost}:${targetPort}`,
+      name: requestedName || `${targetHost}:${targetPort}`.slice(0, 80),
       hostId,
       bindAddress,
       localPort,
@@ -998,6 +1139,7 @@ export class App extends EventEmitter {
       enabled: input.enabled ?? true,
       autoStart: input.autoStart ?? true,
       syncFirewall: input.syncFirewall ?? true,
+      allowLanAccess: input.allowLanAccess === true,
       group: normalizeGroupName(input.group),
       createdAt: now,
       updatedAt: now,
@@ -1007,13 +1149,30 @@ export class App extends EventEmitter {
       draft.mappings.push(mapping);
       draft.mappingGroupOrder = normalizeGroupOrder(draft.mappingGroupOrder, draft.mappings);
     });
-    await this.forward.sync(this.store.get().mappings);
+    await this.syncForward();
+
+    if (mapping.enabled) {
+      const runtime = this.forward.peekRuntime(mapping.id);
+      if (!runtime.listening) {
+        const detail = runtime.lastError ?? '本地监听未建立';
+        await this.store.update((draft) => {
+          draft.mappings = draft.mappings.filter((item) => item.id !== mapping.id);
+          draft.mappingGroupOrder = normalizeGroupOrder(draft.mappingGroupOrder, draft.mappings);
+        });
+        await this.syncForward();
+        this.forward.forget(mapping.id);
+        this.scheduleFirewallSync();
+        this.logger.warn('mapping', `映射「${mapping.name}」创建失败，已回滚：${detail}`);
+        throw new AppError(`映射未创建：${detail}`, 409);
+      }
+    }
+
     this.scheduleFirewallSync();
     this.logger.info(
       'mapping',
       `已创建映射「${mapping.name}」：${bindAddress}:${localPort} → ${targetHost}:${targetPort}${mapping.enabled ? '' : '（未启用）'}`,
     );
-    this.emit('change');
+    this.notifyChange();
     return mapping;
   }
 
@@ -1021,18 +1180,22 @@ export class App extends EventEmitter {
     const config = this.store.get();
     const current = config.mappings.find((mapping) => mapping.id === id);
     if (!current) throw new AppError('映射不存在', 404);
-    // ConfigStore mutates the live config object, so the audit diff needs a
-    // copy taken before the update - otherwise both sides are the same object.
+    // 审计 diff 与监听失败回滚都需要更新前的快照。
     const existing: MappingConfig = { ...current };
 
-    const localPort =
-      input.localPort !== undefined ? clampPort(input.localPort, existing.localPort) : existing.localPort;
-    const targetPort =
-      input.targetPort !== undefined ? clampPort(input.targetPort, existing.targetPort) : existing.targetPort;
-    const bindAddress = input.bindAddress ?? existing.bindAddress;
-    const targetHost = input.targetHost ? String(input.targetHost).trim() : existing.targetHost;
-    if (!isValidPort(localPort) || !isValidPort(targetPort)) throw new AppError('端口不合法');
+    const localPort = input.localPort !== undefined ? Number(input.localPort) : existing.localPort;
+    const targetPort = input.targetPort !== undefined ? Number(input.targetPort) : existing.targetPort;
+    const bindAddress =
+      input.bindAddress === undefined ? existing.bindAddress : String(input.bindAddress).trim();
+    const targetHost =
+      input.targetHost === undefined ? existing.targetHost : String(input.targetHost).trim();
+    if (!isValidPort(localPort)) throw new AppError('本地端口不合法');
+    if (!isValidPort(targetPort)) throw new AppError('目标端口不合法');
+    if (!isValidBindAddress(bindAddress)) throw new AppError('本地绑定地址不合法');
     if (!isValidHostname(targetHost)) throw new AppError('目标地址不合法');
+    if (input.name !== undefined && input.name.trim().length > 80) {
+      throw new AppError('映射名称过长（最多 80 个字符）');
+    }
     if (
       config.mappings.some(
         (mapping) =>
@@ -1043,7 +1206,10 @@ export class App extends EventEmitter {
     ) {
       throw new AppError(`本地端口 ${localPort} 已被其他映射占用`);
     }
-    if (localPort !== existing.localPort && !(await isPortFree(localPort, bindAddress))) {
+    if (
+      (localPort !== existing.localPort || bindAddress !== existing.bindAddress) &&
+      !(await isPortFree(localPort, bindAddress))
+    ) {
       throw new AppError(`本地端口 ${localPort} 已被系统其他程序占用`);
     }
 
@@ -1058,21 +1224,52 @@ export class App extends EventEmitter {
       if (input.enabled !== undefined) mapping.enabled = input.enabled;
       if (input.syncFirewall !== undefined) mapping.syncFirewall = input.syncFirewall;
       if (input.autoStart !== undefined) mapping.autoStart = input.autoStart;
+      if (input.allowLanAccess !== undefined) mapping.allowLanAccess = input.allowLanAccess;
       if (input.group !== undefined) mapping.group = normalizeGroupName(input.group);
       mapping.updatedAt = new Date().toISOString();
       draft.mappingGroupOrder = normalizeGroupOrder(draft.mappingGroupOrder, draft.mappings);
     });
 
-    await this.forward.sync(this.store.get().mappings);
+    // 只有「停用 → 启用」才算手动启动；仅仅编辑名称/端口不能把被抑制的映射
+    // 悄悄拉起来（界面里那条路径是卡片上的「启动」按钮）。
+    if (existing.enabled === false && input.enabled === true) {
+      this.suppressedMappings.delete(id);
+    }
+
+    await this.syncForward();
+    const updated = this.store.get().mappings.find((mapping) => mapping.id === id) as
+      | MappingConfig
+      | undefined;
+    if (!updated) throw new AppError('映射不存在', 404);
+
+    const listenChanged =
+      existing.enabled !== updated.enabled ||
+      existing.bindAddress !== updated.bindAddress ||
+      existing.localPort !== updated.localPort;
+    if (this.mappingIsActive(updated) && updated.enabled && listenChanged) {
+      const runtime = this.forward.peekRuntime(updated.id);
+      if (!runtime.listening) {
+        const detail = runtime.lastError ?? '本地监听未建立';
+        await this.store.update((draft) => {
+          const target = draft.mappings.find((item) => item.id === id);
+          if (target) Object.assign(target, existing);
+          draft.mappingGroupOrder = normalizeGroupOrder(draft.mappingGroupOrder, draft.mappings);
+        });
+        await this.syncForward();
+        this.scheduleFirewallSync();
+        this.logger.warn('mapping', `映射「${existing.name}」更新失败，已回滚：${detail}`);
+        throw new AppError(`映射未更新：${detail}`, 409);
+      }
+    }
+
     // Reconciliation runs behind the API response: a name or group edit must
     // not wait for two PowerShell round trips on the B side.
     this.scheduleFirewallSync();
-    const updated = this.store.get().mappings.find((mapping) => mapping.id === id) as MappingConfig;
     const changes = describeMappingChanges(existing, updated);
     if (changes.length > 0) {
       this.logger.info('mapping', `已更新映射「${updated.name}」：${changes.join('；')}`);
     }
-    this.emit('change');
+    this.notifyChange();
     return updated;
   }
 
@@ -1102,7 +1299,7 @@ export class App extends EventEmitter {
       draft.mappingGroupOrder = normalizeGroupOrder(draft.mappingGroupOrder, draft.mappings);
     });
     this.logger.info('mapping', `分组「${fromName}」已重命名为「${toName}」，${renamed} 条映射随之移动`);
-    this.emit('change');
+    this.notifyChange();
     return { renamed, name: toName };
   }
 
@@ -1118,7 +1315,7 @@ export class App extends EventEmitter {
       moved = clearGroupInConfig(draft, target);
     });
     this.logger.info('mapping', `已删除分组「${target}」，${moved} 条映射移至「未分组」`);
-    this.emit('change');
+    this.notifyChange();
     return { moved };
   }
 
@@ -1130,7 +1327,7 @@ export class App extends EventEmitter {
       draft.mappingGroupOrder = next;
     });
     this.logger.info('mapping', `分组顺序已更新：${next.length > 0 ? next.join(' → ') : '（空）'}`);
-    this.emit('change');
+    this.notifyChange();
     return { order: next };
   }
 
@@ -1141,8 +1338,11 @@ export class App extends EventEmitter {
       draft.mappings = draft.mappings.filter((item) => item.id !== id);
       draft.mappingGroupOrder = normalizeGroupOrder(draft.mappingGroupOrder, draft.mappings);
     });
-    await this.forward.sync(this.store.get().mappings);
-    const cleanedNow = this.link.isOnline();
+    await this.syncForward();
+    this.forward.forget(id);
+    this.suppressedMappings.delete(id);
+    const belongsToActiveHost = mappingBelongsToActiveHost(mapping, this.store.get().activeHostId);
+    const cleanedNow = belongsToActiveHost && this.link.isOnline();
     if (cleanedNow) {
       // Targeted removal: this already deletes exactly the two rules for this
       // mapping and refreshes the list, so a full reconcile would only add a
@@ -1151,11 +1351,13 @@ export class App extends EventEmitter {
     }
     this.logger.info(
       'mapping',
-      cleanedNow
-        ? `已删除映射「${mapping.name}」并清理 B 侧规则`
-        : `已删除映射「${mapping.name}」（隧道离线，B 侧规则将在下次连接时清理）`,
+      belongsToActiveHost
+        ? cleanedNow
+          ? `已删除映射「${mapping.name}」并清理 B 侧规则`
+          : `已删除映射「${mapping.name}」（隧道离线，B 侧规则将在下次连接时清理）`
+        : `已删除映射「${mapping.name}」（属于其他主机，B 侧规则将在该主机连接后清理）`,
     );
-    this.emit('change');
+    this.notifyChange();
   }
 
   async findFreePort(preferred: number): Promise<number> {
@@ -1168,6 +1370,26 @@ export class App extends EventEmitter {
   }
 
   /**
+   * 手动启动一条被开机策略抑制的映射。
+   * 与「启用」的区别：映射本身已经是启用状态，只是启动时没有自动监听。
+   */
+  async startMapping(id: string): Promise<MappingRuntime> {
+    const mapping = this.store.get().mappings.find((item) => item.id === id);
+    if (!mapping) throw new AppError('映射不存在', 404);
+    if (!this.mappingIsActive(mapping)) throw new AppError('该映射属于未连接的主机', 409);
+    if (!mapping.enabled) throw new AppError('请先启用该映射', 409);
+    this.suppressedMappings.delete(id);
+    await this.syncForward();
+    const runtime = this.forward.peekRuntime(id);
+    this.scheduleFirewallSync();
+    if (!runtime.listening) {
+      throw new AppError(runtime.lastError ?? '本地监听未建立', 409);
+    }
+    this.logger.info('mapping', `映射「${mapping.name}」已手动启动监听`);
+    return runtime;
+  }
+
+  /**
    * Opens a short-lived SSH channel to the mapping target and closes it.
    * A successful open means B managed to establish the TCP connection, so this
    * checks the real path without sending any application data.
@@ -1175,6 +1397,7 @@ export class App extends EventEmitter {
   async testMapping(id: string): Promise<{ ok: boolean; ms: number; message: string }> {
     const mapping = this.store.get().mappings.find((item) => item.id === id);
     if (!mapping) throw new AppError('映射不存在', 404);
+    if (!this.mappingIsActive(mapping)) throw new AppError('该映射属于未连接的主机', 409);
     if (!this.link.isOnline()) throw new AppError('隧道未连接', 409);
 
     const started = Date.now();
@@ -1201,13 +1424,28 @@ export class App extends EventEmitter {
     const config = this.store.get();
     const before = config.proxy;
     const next = sanitizeProxy(input, before);
-    await this.store.update((draft) => {
-      draft.proxy = next;
-    });
-    await this.proxy.apply(next);
+    try {
+      await this.store.update((draft) => {
+        draft.proxy = next;
+      });
+      await this.proxy.apply(next);
+      // start() 把端口占用等错误写在 runtime.error 里而不抛出；这里统一
+      // 转成 API 失败并回滚，避免界面提示「已启用」但实际没监听。
+      if (next.enabled && !this.proxy.runtime.running) {
+        throw new Error(this.proxy.runtime.error ?? '代理未启动');
+      }
+    } catch (error) {
+      const detail = summarizeError(error, 300);
+      this.logger.warn('proxy', `代理设置应用失败，正在回滚：${detail}`);
+      await this.store.update((draft) => {
+        draft.proxy = before;
+      }).catch(() => undefined);
+      await this.proxy.apply(before).catch(() => undefined);
+      throw new AppError(`代理设置应用失败：${detail}`, 502);
+    }
     const changes = describeProxyChanges(before, next);
     if (changes.length > 0) this.logger.info('proxy', `代理设置已更新：${changes.join('；')}`);
-    this.emit('change');
+    this.notifyChange();
     return next;
   }
 
@@ -1229,22 +1467,41 @@ export class App extends EventEmitter {
    * on an operation that already succeeded locally.
    */
   private scheduleFirewallSync(): void {
-    void this.syncFirewall().catch((error: Error) => {
+    // 第一次修改立即对账；对账进行中再发生的修改合并成一次后续同步，
+    // 既不拖延首条规则的创建，也不会为连续编辑排队多轮 SSH。
+    if (this.firewallSyncRunning) {
+      this.firewallSyncQueued = true;
+      return;
+    }
+    void this.runScheduledFirewallSync();
+  }
+
+  private async runScheduledFirewallSync(): Promise<void> {
+    this.firewallSyncRunning = true;
+    try {
+      await this.syncFirewall();
+    } catch (error) {
       this.logger.warn('firewall', `规则同步失败：${summarizeError(error)}`);
-    });
+    } finally {
+      this.firewallSyncRunning = false;
+      if (this.firewallSyncQueued) {
+        this.firewallSyncQueued = false;
+        void this.runScheduledFirewallSync();
+      }
+    }
   }
 
   syncFirewall(): Promise<{ added: number; removed: number }> {
     return this.enqueueFirewall(async () => {
       if (!this.link.isOnline()) return { added: 0, removed: 0 };
-      const desired: FirewallDesiredPort[] = this.store
-        .get()
-        .mappings.filter(firewallOwned)
+      const desired: FirewallDesiredPort[] = mappingsForActiveHost(this.store.get())
+        .filter(firewallOwned)
         .map((mapping) => ({
           mappingId: mapping.id,
           port: mapping.targetPort,
           targetHost: mapping.targetHost,
           sync: mapping.syncFirewall,
+          allowLan: mapping.allowLanAccess,
         }));
       return this.firewall.sync(desired);
     });
@@ -1253,7 +1510,7 @@ export class App extends EventEmitter {
   async updateSettings(input: Partial<AppConfig['settings']>): Promise<AppConfig['settings']> {
     const before = this.store.get().settings;
     await this.store.update((draft) => {
-      draft.settings = { ...draft.settings, ...input };
+      draft.settings = sanitizeSettings({ ...draft.settings, ...input }, draft.settings);
     });
     const settings = this.store.get().settings;
     if (before.reconnect !== settings.reconnect) {
@@ -1262,10 +1519,22 @@ export class App extends EventEmitter {
     if (before.theme !== settings.theme) {
       this.logger.info('settings', `主题已切换为${settings.theme === 'light' ? '浅色' : '深色'}`);
     }
+    if (before.startProxyOnBoot !== settings.startProxyOnBoot) {
+      this.logger.info(
+        'settings',
+        settings.startProxyOnBoot ? '下次启动将自动启动代理' : '下次启动不自动启动代理',
+      );
+    }
+    if (before.startMappingsOnBoot !== settings.startMappingsOnBoot) {
+      this.logger.info(
+        'settings',
+        settings.startMappingsOnBoot ? '下次启动将自动监听映射' : '下次启动不自动监听映射',
+      );
+    }
     const host = this.store.getActiveHost();
     const tunnelDown = host?.connectionType === 'azure-bastion' && !this.bastion.isReady();
     this.link.setAutoReconnect(tunnelDown ? false : settings.reconnect);
-    this.emit('change');
+    this.notifyChange();
     return settings;
   }
 
@@ -1289,7 +1558,7 @@ export class App extends EventEmitter {
   private async handleOnline(): Promise<void> {
     this.logger.info('app', '隧道在线，正在恢复业务');
     await this.persistFirstFingerprint();
-    await this.forward.sync(this.store.get().mappings);
+    await this.syncForward();
     try {
       const result = await this.syncFirewall();
       if (result.added || result.removed) {
@@ -1298,7 +1567,7 @@ export class App extends EventEmitter {
     } catch (error) {
       this.logger.warn('firewall', `规则同步失败：${summarizeError(error)}`);
     }
-    this.emit('change');
+    this.notifyChange();
   }
 
   /** TOFU for hosts created before fingerprints were recorded. */
@@ -1317,7 +1586,9 @@ export class App extends EventEmitter {
   }
 
   private tick(): void {
-    for (const mapping of this.store.get().mappings) {
+    const active = this.activeMappings();
+    const activeIds = new Set(active.map((mapping) => mapping.id));
+    for (const mapping of active) {
       const runtime = this.forward.runtimeFor(mapping.id);
       const before = this.previous.get(mapping.id);
       const rateIn = before ? Math.max(0, runtime.bytesIn - before.bytesIn) : 0;
@@ -1325,6 +1596,9 @@ export class App extends EventEmitter {
       this.rates.set(mapping.id, { rateIn, rateOut });
       this.previous.set(mapping.id, { bytesIn: runtime.bytesIn, bytesOut: runtime.bytesOut });
     }
+    // 删除/切换主机后的映射不再参与快照，清掉两份速率表避免长会话里缓慢堆积。
+    for (const id of this.previous.keys()) if (!activeIds.has(id)) this.previous.delete(id);
+    for (const id of this.rates.keys()) if (!activeIds.has(id)) this.rates.delete(id);
 
     const proxyRuntime = this.proxy.runtime;
     this.proxyRate = {
@@ -1342,6 +1616,26 @@ export class App extends EventEmitter {
 }
 
 /**
+ * 单活动主机语义：映射属于创建时的 hostId；旧配置没有 hostId 时视为当前主机。
+ * 非活动主机的映射保留在配置里，但不监听、不参与防火墙对账。
+ */
+export function mappingBelongsToActiveHost(
+  mapping: Pick<MappingConfig, 'hostId'>,
+  activeHostId: string | null,
+): boolean {
+  if (!mapping.hostId) return true;
+  return activeHostId !== null && mapping.hostId === activeHostId;
+}
+
+export function mappingsForActiveHost(
+  config: Pick<AppConfig, 'activeHostId' | 'mappings'>,
+): MappingConfig[] {
+  return config.mappings.filter((mapping) =>
+    mappingBelongsToActiveHost(mapping, config.activeHostId),
+  );
+}
+
+/**
  * Human-readable diff used for the audit log. Order follows the UI so the log
  * line reads like the change the user made.
  */
@@ -1351,6 +1645,12 @@ export function describeMappingChanges(before: MappingConfig, after: MappingConf
   if (before.enabled !== after.enabled) changes.push(after.enabled ? '已启用监听' : '已停用监听');
   if (before.syncFirewall !== after.syncFirewall) {
     changes.push(after.syncFirewall ? '开启防火墙同步' : '关闭防火墙同步');
+  }
+  if (before.autoStart !== after.autoStart) {
+    changes.push(after.autoStart ? '开启随程序启动自动监听' : '关闭随程序启动自动监听');
+  }
+  if (before.allowLanAccess !== after.allowLanAccess) {
+    changes.push(after.allowLanAccess ? 'B 侧防火墙允许局域网访问' : 'B 侧防火墙仅允许回环访问');
   }
   if (before.bindAddress !== after.bindAddress || before.localPort !== after.localPort) {
     changes.push(

@@ -14,6 +14,7 @@ function rowTone(mapping: Mapping): 'ok' | 'warn' | 'off' {
 function rowStateLabel(mapping: Mapping): string {
   if (!mapping.enabled) return '已停用';
   if (mapping.runtime.listening) return '监听中';
+  if (mapping.runtime.suppressed) return '未启动（开机策略）';
   return mapping.runtime.lastError ?? '等待隧道';
 }
 

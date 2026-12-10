@@ -135,6 +135,8 @@ export interface MappingConfig {
   enabled: boolean;
   autoStart: boolean;
   syncFirewall: boolean;
+  /** 是否显式允许 B 侧防火墙对局域网放行目标端口；默认 false（仅回环）。 */
+  allowLanAccess: boolean;
   /** 端口映射分组名；空字符串表示「未分组」。 */
   group: string;
   createdAt: string;
@@ -185,6 +187,8 @@ export interface MappingRuntime {
   rateIn: number;
   rateOut: number;
   lastError: string | null;
+  /** 因开机策略没有自动监听，等待手动启动。 */
+  suppressed: boolean;
 }
 
 /** Same counter convention as MappingRuntime: in = 下行, out = 上行. */
@@ -197,6 +201,8 @@ export interface ProxyRuntime {
   bytesOut: number;
   rateIn: number;
   rateOut: number;
+  /** 因开机策略没有自动启动，等待手动启动。 */
+  suppressed: boolean;
 }
 
 export interface FirewallRuleInfo {
@@ -208,6 +214,8 @@ export interface FirewallRuleInfo {
   port: number | null;
   /** TCP / UDP / Any；用于识别被改过协议的规则。 */
   protocol: string | null;
+  /** 规则的远程地址；旧规则或 Any 为 null/Any，需要重建为回环范围。 */
+  remoteAddress: string | null;
 }
 
 export interface ProxyLogEntry {
@@ -255,6 +263,9 @@ export interface AppSnapshot {
     hostKeyMismatch: { expected: string; actual: string } | null;
   };
   host: HostPublicConfig | null;
+  /** 所有已配置主机；`host` 只是当前活动主机。 */
+  hosts: HostPublicConfig[];
+  activeHostId: string | null;
   bastion: BastionSnapshot;
   mappings: Array<MappingConfig & { runtime: MappingRuntime }>;
   mappingGroupOrder: string[];

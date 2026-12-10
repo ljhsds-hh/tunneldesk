@@ -34,11 +34,3 @@ export function redactSecrets(text: string, secrets: string[]): string {
   }
   return result;
 }
-
-/** 配置卡片里的打码展示。 */
-export function maskValue(value: string): string {
-  const text = String(value ?? '');
-  if (!text) return '未填写';
-  if (text.length <= 8) return '••••••';
-  return `${text.slice(0, 4)}…${text.slice(-4)}`;
-}

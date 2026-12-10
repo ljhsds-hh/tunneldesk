@@ -6,7 +6,7 @@ import path from 'node:path';
 import { BASTION_LOCAL_PORT, BASTION_RESOURCE_PORT, buildTunnelArgs } from '../src/bastion/command.js';
 import { scanPortOwner } from '../src/bastion/manager.js';
 import { cipherToRdpHex, decryptPassword, encryptPassword } from '../src/bastion/dpapi.js';
-import { bastionSecrets, maskSecrets, maskValue } from '../src/bastion/mask.js';
+import { bastionSecrets, maskSecrets } from '../src/bastion/mask.js';
 import { buildRdpFile } from '../src/bastion/rdp.js';
 import { loadHostCredentials } from '../src/ssh/keys.js';
 import { validateBastionInput } from '../src/bastion/validate.js';
@@ -79,11 +79,6 @@ describe('secret masking', () => {
 
   it('strips ANSI escape sequences', () => {
     expect(maskSecrets('\u001b[31merror\u001b[0m', null)).toBe('error');
-  });
-
-  it('masks short and long values for display', () => {
-    expect(maskValue('short')).toBe('••••••');
-    expect(maskValue('abcdefghijklmnop')).toBe('abcd…mnop');
   });
 });
 

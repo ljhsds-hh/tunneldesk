@@ -8,12 +8,34 @@ import { clampText, summarizeError, toSingleLine } from '../util/text.js';
 
 export const RULE_GROUP = 'TunnelDesk';
 export const RULE_PREFIX = 'TunnelDesk-';
+/**
+ * 规则只匹配回环来源。端口映射通过 SSH direct-tcpip 访问 B 的 127.0.0.1，
+ * 不需要把目标端口暴露到 B 的网络接口；限制来源可避免映射 3389 等端口时
+ * 顺带把服务开放给整个局域网。
+ */
+const RULE_REMOTE_ADDRESS = "'127.0.0.1','::1'";
 
 /** Get-NetFirewallPortFilter returns "TCP" (or numeric 6 in some Windows builds). */
 function isTcpProtocol(protocol: string | null): boolean {
   if (!protocol) return false;
   const value = protocol.trim().toLowerCase();
   return value === 'tcp' || value === '6';
+}
+
+/**
+ * 规则来源是否已经收窄到回环。旧版本创建的规则远程地址是 Any，
+ * 升级后必须在对账时识别出来并重建，不能因为端口/方向正确就跳过。
+ */
+function isLoopbackRemote(value: string | null): boolean {
+  if (!value) return false;
+  const parts = value
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length === 0) return false;
+  return parts.every(
+    (part) => part === '127.0.0.1' || part === '::1' || part === '0:0:0:0:0:0:0:1',
+  );
 }
 
 export function ruleNameFor(mappingId: string): string {
@@ -28,11 +50,23 @@ export function mappingIdFromRuleName(name: string): string | null {
 export interface RuleTarget {
   mappingId: string;
   port: number;
+  /** true: 显式允许局域网来源；false/省略: 仅回环来源。 */
+  allowLan?: boolean;
 }
 
 /** PowerShell single-quoted literal: escaping only `'` keeps the rule name identical. */
 function psQuote(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
+}
+
+/** 旧版/显式 opt-in 规则使用 Any；用户明确开启时才允许非回环来源。 */
+function isAnyRemote(value: string | null): boolean {
+  if (!value) return false;
+  return value
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean)
+    .every((part) => part === 'any' || part === '*');
 }
 
 /**
@@ -45,8 +79,9 @@ export function buildRuleScript(targets: RuleTarget[]): string {
   const blocks = targets.map((target) => {
     const name = ruleNameFor(target.mappingId);
     const quoted = psQuote(name);
+    const remote = target.allowLan ? 'Any' : RULE_REMOTE_ADDRESS;
     const create = (direction: string) =>
-      `New-NetFirewallRule -DisplayName ${quoted} -Group ${psQuote(RULE_GROUP)} -Direction ${direction} -Action Allow -Protocol TCP -LocalPort ${target.port} -Profile Any -Description 'TunnelDesk managed rule' | Out-Null`;
+      `New-NetFirewallRule -DisplayName ${quoted} -Group ${psQuote(RULE_GROUP)} -Direction ${direction} -Action Allow -Protocol TCP -LocalPort ${target.port} -RemoteAddress ${remote} -Profile Any -Description 'TunnelDesk managed rule' | Out-Null`;
     return [
       `try {`,
       `  Remove-NetFirewallRule -DisplayName ${quoted} -ErrorAction SilentlyContinue`,
@@ -91,11 +126,14 @@ export function buildRuleListScript(): string {
     '}',
     'foreach ($rule in $rules) {',
     '  $pf = $rule | Get-NetFirewallPortFilter',
+    '  $af = $rule | Get-NetFirewallAddressFilter',
     '  $protocol = $pf.Protocol',
     "  if ($protocol -is [array]) { $protocol = ($protocol -join ',') }",
     '  $port = $pf.LocalPort',
     "  if ($port -is [array]) { $port = ($port -join ',') }",
-    `  Write-Output ($rule.DisplayName + '|' + $rule.Direction + '|' + $rule.Enabled + '|' + $protocol + '|' + $port)`,
+    '  $remote = $af.RemoteAddress',
+    "  if ($remote -is [array]) { $remote = ($remote -join ',') }",
+    `  Write-Output ($rule.DisplayName + '|' + $rule.Direction + '|' + $rule.Enabled + '|' + $protocol + '|' + $port + '|' + $remote)`,
     '}',
   ].join('\n');
 }
@@ -128,6 +166,8 @@ export interface FirewallDesiredPort {
   targetHost: string;
   /** true: 自动创建/修复；false: 只保留已有规则，不新建也不修复。 */
   sync: boolean;
+  /** true: 显式允许局域网来源（Any）；false/省略: 仅回环来源。 */
+  allowLan?: boolean;
 }
 
 /**
@@ -174,7 +214,9 @@ export class FirewallManager {
   async applyMapping(mapping: MappingConfig): Promise<boolean> {
     if (!firewallEligible(mapping)) return true;
     try {
-      const outcome = await this.applyRules([{ mappingId: mapping.id, port: mapping.targetPort }]);
+      const outcome = await this.applyRules([
+        { mappingId: mapping.id, port: mapping.targetPort, allowLan: mapping.allowLanAccess === true },
+      ]);
       if (outcome.ok > 0) {
         this.privilege = 'elevated';
         this.logger.info('firewall', `已放行 B 端口 ${mapping.targetPort}（映射 ${mapping.name}）`);
@@ -256,8 +298,10 @@ export class FirewallManager {
     const orphanNames = [...existingByName.keys()].filter((name) => !desiredByName.has(name));
     let removed = 0;
     if (orphanNames.length > 0) {
+      // 规则名来自 B 的返回值，仍按 PowerShell 单引号字面量转义，
+      // 避免恶意或误建的规则名把对账脚本变成代码执行入口。
       const script = orphanNames
-        .map((name) => `Remove-NetFirewallRule -DisplayName '${name}' -ErrorAction SilentlyContinue`)
+        .map((name) => `Remove-NetFirewallRule -DisplayName ${psQuote(name)} -ErrorAction SilentlyContinue`)
         .join('; ');
       try {
         await this.link.exec(powershell(`${script}; Write-Output 'CLEANED'`), 20000);
@@ -275,7 +319,7 @@ export class FirewallManager {
       // syncFirewall=false: keep what exists, but do not create or repair it.
       if (!item.sync) continue;
       if (this.rulesAreCurrent(existingByName.get(name) ?? [], item)) continue;
-      pending.push({ mappingId: item.mappingId, port: item.port });
+      pending.push({ mappingId: item.mappingId, port: item.port, allowLan: item.allowLan });
     }
 
     let added = 0;
@@ -316,7 +360,11 @@ export class FirewallManager {
 
     this.removedOrphans = removed;
     this.lastReconciledAt = new Date().toISOString();
-    await this.refresh().catch(() => undefined);
+    // 没有变化时 this.rules 已经是本次 list() 的结果，再跑一次全量枚举
+    // 只是多一趟 SSH 往返；只有真正新增/删除了规则才需要刷新。
+    if (added > 0 || removed > 0) {
+      await this.refresh().catch(() => undefined);
+    }
     return { added, removed };
   }
 
@@ -326,12 +374,14 @@ export class FirewallManager {
     const inbound = rules.filter((rule) => rule.direction.toLowerCase().startsWith('in'));
     const outbound = rules.filter((rule) => rule.direction.toLowerCase().startsWith('out'));
     if (inbound.length !== 1 || outbound.length !== 1) return false;
+    const remoteOk = item.allowLan ? isAnyRemote : isLoopbackRemote;
     return [inbound[0], outbound[0]].every(
       (rule) =>
         rule !== undefined &&
         rule.enabled &&
         rule.port === item.port &&
-        isTcpProtocol(rule.protocol),
+        isTcpProtocol(rule.protocol) &&
+        remoteOk(rule.remoteAddress),
     );
   }
 
@@ -363,7 +413,8 @@ export class FirewallManager {
     for (const line of result.stdout.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed || !trimmed.includes('|')) continue;
-      const [name = '', direction = '', enabled = '', protocol = '', localPort = ''] = trimmed.split('|');
+      const [name = '', direction = '', enabled = '', protocol = '', localPort = '', remote = ''] =
+        trimmed.split('|');
       const mappingId = mappingIdFromRuleName(name);
       if (!mappingId) continue;
       const port = /^\d+$/.test(localPort.trim()) ? Number(localPort) : null;
@@ -374,6 +425,7 @@ export class FirewallManager {
         enabled: enabled.toLowerCase() !== 'false',
         port,
         protocol: protocol || null,
+        remoteAddress: remote.trim() || null,
       });
     }
     this.rules = parsed.sort((a, b) => a.name.localeCompare(b.name) || a.direction.localeCompare(b.direction));

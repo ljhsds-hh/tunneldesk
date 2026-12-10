@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,7 +9,12 @@ import {
   buildRuleScript,
   ruleNameFor,
 } from '../src/firewall/manager.js';
-import { describeMappingChanges, describeProxyChanges } from '../src/app.js';
+import {
+  describeMappingChanges,
+  describeProxyChanges,
+  mappingBelongsToActiveHost,
+  mappingsForActiveHost,
+} from '../src/app.js';
 import { Logger } from '../src/util/logger.js';
 import { APP_VERSION } from '../src/version.js';
 import type { SshLink } from '../src/ssh/link.js';
@@ -20,8 +26,14 @@ function decode(command: string): string {
   return Buffer.from(encoded, 'base64').toString('utf16le');
 }
 
-function ruleLine(name: string, direction: 'Inbound' | 'Outbound', port: number, enabled = true): string {
-  return `${name}|${direction}|${enabled ? 'True' : 'False'}|TCP|${port}`;
+function ruleLine(
+  name: string,
+  direction: 'Inbound' | 'Outbound',
+  port: number,
+  enabled = true,
+  remote = '127.0.0.1,::1',
+): string {
+  return `${name}|${direction}|${enabled ? 'True' : 'False'}|TCP|${port}|${remote}`;
 }
 
 /** Real PowerShell text when the TunnelDesk group exists but has no members. */
@@ -81,6 +93,7 @@ function makeMapping(overrides: Partial<MappingConfig> = {}): MappingConfig {
     enabled: true,
     autoStart: true,
     syncFirewall: true,
+    allowLanAccess: false,
     group: '',
     createdAt: '2026-11-11T00:00:00.000Z',
     updatedAt: '2026-11-11T00:00:00.000Z',
@@ -98,7 +111,17 @@ describe('buildRuleScript', () => {
     expect(script).toContain("Write-Output 'OK|TunnelDesk-map_a'");
     expect(script).toContain("Write-Output ('ERR|TunnelDesk-map_b|'");
     expect(script).toContain('-LocalPort 5432');
+    expect(script).toContain("-RemoteAddress '127.0.0.1','::1'");
     expect(script).toContain("$ErrorActionPreference = 'Continue'");
+  });
+
+  it('uses Any only when LAN access is explicitly opted in', () => {
+    expect(buildRuleScript([{ mappingId: 'map_lan', port: 3389, allowLan: true }])).toContain(
+      '-RemoteAddress Any',
+    );
+    expect(buildRuleScript([{ mappingId: 'map_local', port: 3389 }])).toContain(
+      "-RemoteAddress '127.0.0.1','::1'",
+    );
   });
 
   it('isolates each rule in its own try/catch so one failure cannot hide the rest', () => {
@@ -383,6 +406,101 @@ describe('audit helpers', () => {
   });
 });
 
+describe('active-host mapping isolation', () => {
+  it('keeps legacy mappings but filters mappings owned by other hosts', () => {
+    const mappings = [
+      makeMapping({ id: 'map_a', hostId: 'host_a' }),
+      makeMapping({ id: 'map_b', hostId: 'host_b' }),
+      makeMapping({ id: 'map_legacy', hostId: '' }),
+    ];
+    expect(mappingsForActiveHost({ activeHostId: 'host_a', mappings }).map((item) => item.id)).toEqual([
+      'map_a',
+      'map_legacy',
+    ]);
+    expect(mappingBelongsToActiveHost({ hostId: 'host_b' }, 'host_a')).toBe(false);
+  });
+
+  it('hides other-host mappings from the snapshot and rejects probing them', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-data-'));
+    process.env.TUNNELDESK_DATA_DIR = dataDir;
+    const { App } = await import('../src/app.js');
+    const app = new App();
+    await app.store.update((draft) => {
+      draft.hosts = [
+        { id: 'host_a', name: 'A', host: '10.0.0.1', port: 22, username: 'u' } as HostConfig,
+        { id: 'host_b', name: 'B', host: '10.0.0.2', port: 22, username: 'u' } as HostConfig,
+      ];
+      draft.activeHostId = 'host_a';
+      draft.mappings = [
+        makeMapping({ id: 'map_a', hostId: 'host_a' }),
+        makeMapping({ id: 'map_b', hostId: 'host_b' }),
+      ];
+    });
+
+    expect(app.snapshot().mappings.map((mapping) => mapping.id)).toEqual(['map_a']);
+    await expect(app.testMapping('map_b')).rejects.toMatchObject({ status: 409 });
+
+    await app.shutdown();
+    delete process.env.TUNNELDESK_DATA_DIR;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('only reconciles firewall rules for the active host', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-data-'));
+    process.env.TUNNELDESK_DATA_DIR = dataDir;
+    const { App } = await import('../src/app.js');
+    const app = new App();
+    await app.store.update((draft) => {
+      draft.hosts = [
+        { id: 'host_a', name: 'A', host: '10.0.0.1', port: 22, username: 'u' } as HostConfig,
+        { id: 'host_b', name: 'B', host: '10.0.0.2', port: 22, username: 'u' } as HostConfig,
+      ];
+      draft.activeHostId = 'host_a';
+      draft.mappings = [
+        makeMapping({ id: 'map_a', hostId: 'host_a' }),
+        makeMapping({ id: 'map_b', hostId: 'host_b' }),
+      ];
+    });
+    vi.spyOn(app.link, 'isOnline').mockReturnValue(true);
+    const sync = vi.spyOn(app.firewall, 'sync').mockResolvedValue({ added: 0, removed: 0 });
+
+    await app.syncFirewall();
+    expect(sync).toHaveBeenCalledTimes(1);
+    const desired = sync.mock.calls[0]?.[0] as Array<{ mappingId: string }>;
+    expect(desired.map((item) => item.mappingId)).toEqual(['map_a']);
+
+    await app.shutdown();
+    delete process.env.TUNNELDESK_DATA_DIR;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+});
+
+describe('App.updateProxy failure handling', () => {
+  it('rolls back the saved settings when the new port cannot bind', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-data-'));
+    process.env.TUNNELDESK_DATA_DIR = dataDir;
+    const blocker = net.createServer();
+    await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', () => resolve()));
+    const address = blocker.address();
+    const occupiedPort = typeof address === 'object' && address ? address.port : 0;
+    const { App } = await import('../src/app.js');
+    const app = new App();
+
+    try {
+      await expect(
+        app.updateProxy({ enabled: true, port: occupiedPort }),
+      ).rejects.toMatchObject({ status: 502, message: expect.stringContaining('代理设置应用失败') });
+      expect(app.store.get().proxy.port).toBe(8888);
+      expect(app.store.get().proxy.enabled).toBe(false);
+    } finally {
+      await app.shutdown();
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+      delete process.env.TUNNELDESK_DATA_DIR;
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('App.removeHost firewall cleanup', () => {
   it('cleans the rules of a non-active host instead of leaking them', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-data-'));
@@ -445,8 +563,108 @@ describe('App.removeHost firewall cleanup', () => {
   });
 });
 
+describe('App startup policy', () => {
+  async function freePort(): Promise<number> {
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', () => resolve()));
+    const address = probe.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    return port;
+  }
+
+  it('suppresses generated listeners when the boot policy is off and starts them on demand', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-data-'));
+    process.env.TUNNELDESK_DATA_DIR = dataDir;
+    const { App } = await import('../src/app.js');
+    const app = new App();
+    const localPort = await freePort();
+
+    try {
+      await app.store.update((draft) => {
+        draft.hosts = [
+          { id: 'host_a', name: 'A', host: '10.0.0.1', port: 22, username: 'u' } as HostConfig,
+        ];
+        draft.activeHostId = 'host_a';
+        draft.settings.startMappingsOnBoot = false;
+        draft.mappings = [makeMapping({ id: 'map_boot', hostId: 'host_a', localPort })];
+      });
+
+      const policy = app as unknown as {
+        applyBootPolicy: (config: unknown) => void;
+        syncForward: () => Promise<void>;
+      };
+      policy.applyBootPolicy(app.store.get());
+      await policy.syncForward();
+
+      const suppressed = app.snapshot().mappings[0];
+      expect(suppressed?.runtime.listening).toBe(false);
+      expect(suppressed?.runtime.suppressed).toBe(true);
+      // 配置里的启用状态不变，界面仍按「已启用」展示。
+      expect(suppressed?.enabled).toBe(true);
+
+      const runtime = await app.startMapping('map_boot');
+      expect(runtime.listening).toBe(true);
+      expect(app.snapshot().mappings[0]?.runtime.suppressed).toBe(false);
+    } finally {
+      await app.shutdown();
+      delete process.env.TUNNELDESK_DATA_DIR;
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a mapping without autoStart out of the boot round', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-data-'));
+    process.env.TUNNELDESK_DATA_DIR = dataDir;
+    const { App } = await import('../src/app.js');
+    const app = new App();
+    const localPort = await freePort();
+
+    try {
+      await app.store.update((draft) => {
+        draft.hosts = [
+          { id: 'host_a', name: 'A', host: '10.0.0.1', port: 22, username: 'u' } as HostConfig,
+        ];
+        draft.activeHostId = 'host_a';
+        draft.settings.startMappingsOnBoot = true;
+        draft.mappings = [
+          makeMapping({ id: 'map_pinned', hostId: 'host_a', localPort, autoStart: false }),
+        ];
+      });
+
+      const policy = app as unknown as {
+        applyBootPolicy: (config: unknown) => void;
+        syncForward: () => Promise<void>;
+      };
+      policy.applyBootPolicy(app.store.get());
+      await policy.syncForward();
+
+      expect(app.snapshot().mappings[0]?.runtime.suppressed).toBe(true);
+
+      // 仅仅保存一次编辑（enabled 没变）不能把被抑制的映射悄悄拉起来。
+      await app.updateMapping('map_pinned', { name: '改个名字' });
+      expect(app.snapshot().mappings[0]?.runtime.suppressed).toBe(true);
+      expect(app.snapshot().mappings[0]?.runtime.listening).toBe(false);
+
+      // 「停用 → 启用」等于手动启动，抑制标记随之清除。
+      await app.updateMapping('map_pinned', { enabled: false });
+      await app.updateMapping('map_pinned', { enabled: true });
+      expect(app.snapshot().mappings[0]?.runtime.suppressed).toBe(false);
+      expect(app.snapshot().mappings[0]?.runtime.listening).toBe(true);
+
+      // 单条映射的开机开关可以随时改回来，并写入配置。
+      await app.updateMapping('map_pinned', { autoStart: true });
+      expect(app.store.get().mappings[0]?.autoStart).toBe(true);
+    } finally {
+      await app.shutdown();
+      delete process.env.TUNNELDESK_DATA_DIR;
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('App.updateMapping audit trail', () => {
-  it('logs a field-level diff even though ConfigStore mutates in place', async () => {
+  it('logs a field-level diff captured before the store update', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunneldesk-data-'));
     process.env.TUNNELDESK_DATA_DIR = dataDir;
     const { App } = await import('../src/app.js');
@@ -660,12 +878,17 @@ describe('App trust and probe helpers', () => {
       snapshot: {
         dataDir: string;
         host: { keyPath: string };
+        hosts: Array<{ keyPath: string }>;
         bastion: { profile: { name: string } };
         logs: Array<{ message: string }>;
       };
     };
     expect(parsed.snapshot.dataDir).toBe('***');
     expect(parsed.snapshot.host.keyPath).toBe('***');
+    // 多主机列表里的密钥路径同样不能在诊断包里出现。
+    expect(parsed.snapshot.hosts).toHaveLength(1);
+    expect(parsed.snapshot.hosts[0]?.keyPath).toBe('***');
+    expect(artifact.body).not.toContain(host.keyPath);
     expect(parsed.snapshot.bastion.profile.name).toBe('***');
 
     const messages = parsed.snapshot.logs.map((entry) => entry.message).join('\n');

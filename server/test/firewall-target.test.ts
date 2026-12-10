@@ -17,6 +17,7 @@ function makeMapping(overrides: Partial<MappingConfig> = {}): MappingConfig {
     enabled: true,
     autoStart: true,
     syncFirewall: true,
+    allowLanAccess: false,
     group: '',
     createdAt: '2026-11-10T00:00:00.000Z',
     updatedAt: '2026-11-10T00:00:00.000Z',
@@ -37,8 +38,9 @@ function ruleLine(
   port: number,
   enabled = true,
   protocol = 'TCP',
+  remote = '127.0.0.1,::1',
 ): string {
-  return `${name}|${direction}|${enabled ? 'True' : 'False'}|${protocol}|${port}`;
+  return `${name}|${direction}|${enabled ? 'True' : 'False'}|${protocol}|${port}|${remote}`;
 }
 
 function makeManager(existingRules: string[] = []) {
@@ -192,6 +194,55 @@ describe('FirewallManager.sync reconciliation', () => {
     expect(result).toEqual({ added: 0, removed: 0 });
     expect(scripts.some((s) => s.includes('New-NetFirewallRule'))).toBe(false);
     expect(scripts.some((s) => s.includes('Remove-NetFirewallRule'))).toBe(false);
+  });
+
+  it('recreates rules that are still open to any remote address', async () => {
+    const { manager, scripts } = makeManager([
+      ruleLine('TunnelDesk-map_b', 'Inbound', 3389, true, 'TCP', 'Any'),
+      ruleLine('TunnelDesk-map_b', 'Outbound', 3389, true, 'TCP', 'Any'),
+    ]);
+    const result = await manager.sync([
+      { mappingId: 'map_b', port: 3389, targetHost: '127.0.0.1', sync: true },
+    ]);
+    expect(result.added).toBe(1);
+    const created = scripts.find((s) => s.includes('New-NetFirewallRule')) ?? '';
+    expect(created).toContain("-RemoteAddress '127.0.0.1','::1'");
+  });
+
+  it('escapes quotes in orphan rule names before building the removal script', async () => {
+    const malicious = "TunnelDesk-x'; Write-Output 'PWNED";
+    const { manager, scripts } = makeManager([
+      `${malicious}|Inbound|True|TCP|3389|127.0.0.1,::1`,
+    ]);
+    await manager.sync([]);
+    const cleanup = scripts.find((s) => s.includes('Remove-NetFirewallRule')) ?? '';
+    expect(cleanup).toContain("'TunnelDesk-x''; Write-Output ''PWNED'");
+  });
+
+  it('rebuilds rules when LAN access is explicitly enabled or disabled', async () => {
+    const lan = makeManager([
+      ruleLine('TunnelDesk-map_b', 'Inbound', 3389),
+      ruleLine('TunnelDesk-map_b', 'Outbound', 3389),
+    ]);
+    const enabled = await lan.manager.sync([
+      { mappingId: 'map_b', port: 3389, targetHost: '127.0.0.1', sync: true, allowLan: true },
+    ]);
+    expect(enabled.added).toBe(1);
+    expect(lan.scripts.find((s) => s.includes('New-NetFirewallRule')) ?? '').toContain(
+      '-RemoteAddress Any',
+    );
+
+    const local = makeManager([
+      ruleLine('TunnelDesk-map_b', 'Inbound', 3389, true, 'TCP', 'Any'),
+      ruleLine('TunnelDesk-map_b', 'Outbound', 3389, true, 'TCP', 'Any'),
+    ]);
+    const disabled = await local.manager.sync([
+      { mappingId: 'map_b', port: 3389, targetHost: '127.0.0.1', sync: true, allowLan: false },
+    ]);
+    expect(disabled.added).toBe(1);
+    expect(local.scripts.find((s) => s.includes('New-NetFirewallRule')) ?? '').toContain(
+      "-RemoteAddress '127.0.0.1','::1'",
+    );
   });
 
   it('recreates a rule when the target port changed', async () => {

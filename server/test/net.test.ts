@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import net from 'node:net';
-import { findFreePort, isPortFree } from '../src/util/net.js';
+import {
+  findFreePort,
+  isLoopbackHost,
+  isPortFree,
+  isValidBindAddress,
+} from '../src/util/net.js';
 
 const opened: net.Server[] = [];
 
@@ -27,6 +32,24 @@ describe('port helpers', () => {
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('no port');
     expect(await isPortFree(address.port, '127.0.0.1')).toBe(false);
+  });
+
+  it('only accepts loopback hosts for the console', () => {
+    expect(isLoopbackHost('127.0.0.1')).toBe(true);
+    expect(isLoopbackHost('127.0.0.2')).toBe(false);
+    expect(isLoopbackHost('localhost')).toBe(true);
+    expect(isLoopbackHost('[::1]')).toBe(true);
+    expect(isLoopbackHost('0.0.0.0')).toBe(false);
+    expect(isLoopbackHost('192.168.1.10')).toBe(false);
+  });
+
+  it('accepts localhost or a literal IP as a mapping bind address', () => {
+    expect(isValidBindAddress('127.0.0.1')).toBe(true);
+    expect(isValidBindAddress('0.0.0.0')).toBe(true);
+    expect(isValidBindAddress('::1')).toBe(true);
+    expect(isValidBindAddress('localhost')).toBe(true);
+    expect(isValidBindAddress('example.com')).toBe(false);
+    expect(isValidBindAddress('')).toBe(false);
   });
 
   it('finds the next free port', async () => {

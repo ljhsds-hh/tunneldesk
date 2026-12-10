@@ -7,6 +7,17 @@ import { summarizeError } from '../util/text.js';
 
 const MAX_BODY = 1024 * 1024;
 
+const SECURITY_HEADERS: Record<string, string> = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Permissions-Policy': 'geolocation=(), microphone=(), camera=()',
+  // 前端资源全部本地化；不允许外部脚本/字体，只放宽 React 需要的行内样式。
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+};
+
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -45,9 +56,14 @@ export function startConsoleServer(app: App, options: ServerOptions): Promise<ht
 async function handle(app: App, webDist: string | null, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
   const pathname = url.pathname;
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
 
   try {
     if (pathname === '/proxy.pac') {
+      if (!isLoopbackSocket(req)) {
+        res.writeHead(403).end('Forbidden');
+        return;
+      }
       if (!isLocalRequest(req)) {
         res.writeHead(403).end('Forbidden');
         return;
@@ -56,7 +72,9 @@ async function handle(app: App, webDist: string | null, req: http.IncomingMessag
         res.writeHead(405, { Allow: 'GET, HEAD' }).end('Method Not Allowed');
         return;
       }
-      const script = buildPacScript(app.getConfig().proxy);
+      // PAC 可能在局域网的浏览器里执行；用请求到达本机时使用的地址，
+      // 而不是固定 127.0.0.1，否则其他设备会把请求代理到它自己。
+      const script = buildPacScript(app.getConfig().proxy, hostHeaderName(req));
       res.writeHead(200, {
         'Content-Type': 'application/x-ns-proxy-autoconfig; charset=utf-8',
         'Cache-Control': 'no-store, no-cache, must-revalidate',
@@ -67,7 +85,8 @@ async function handle(app: App, webDist: string | null, req: http.IncomingMessag
     }
 
     if (pathname.startsWith('/api/')) {
-      if (!isLocalRequest(req)) {
+      // Host/Origin 头可以伪造；API 与 PAC 额外要求连接本身来自回环地址。
+      if (!isLoopbackSocket(req) || !isLocalRequest(req)) {
         sendJson(res, 403, { error: '仅允许本机访问' });
         return;
       }
@@ -235,9 +254,18 @@ async function handleApi(app: App, req: http.IncomingMessage, res: http.ServerRe
       targetPort: Number(body.targetPort),
       enabled: body.enabled === undefined ? true : Boolean(body.enabled),
       syncFirewall: body.syncFirewall === undefined ? true : Boolean(body.syncFirewall),
+      autoStart: body.autoStart === undefined ? true : Boolean(body.autoStart),
+      allowLanAccess: body.allowLanAccess === undefined ? false : Boolean(body.allowLanAccess),
       group: asString(body.group),
     });
     sendJson(res, 201, { mapping });
+    return;
+  }
+
+  const mappingStartMatch = pathname.match(/^\/api\/mappings\/([^/]+)\/start$/);
+  if (mappingStartMatch && method === 'POST') {
+    const id = decodeURIComponent(mappingStartMatch[1] ?? '');
+    sendJson(res, 200, { runtime: await app.startMapping(id) });
     return;
   }
 
@@ -261,6 +289,8 @@ async function handleApi(app: App, req: http.IncomingMessage, res: http.ServerRe
         targetPort: body.targetPort === undefined ? undefined : Number(body.targetPort),
         enabled: body.enabled === undefined ? undefined : Boolean(body.enabled),
         syncFirewall: body.syncFirewall === undefined ? undefined : Boolean(body.syncFirewall),
+        autoStart: body.autoStart === undefined ? undefined : Boolean(body.autoStart),
+        allowLanAccess: body.allowLanAccess === undefined ? undefined : Boolean(body.allowLanAccess),
         group: body.group === undefined ? undefined : asString(body.group),
       });
       sendJson(res, 200, { mapping });
@@ -325,6 +355,10 @@ async function handleApi(app: App, req: http.IncomingMessage, res: http.ServerRe
     const settings = await app.updateSettings({
       theme: body.theme === 'light' ? 'light' : body.theme === 'dark' ? 'dark' : undefined,
       reconnect: body.reconnect === undefined ? undefined : Boolean(body.reconnect),
+      startProxyOnBoot:
+        body.startProxyOnBoot === undefined ? undefined : Boolean(body.startProxyOnBoot),
+      startMappingsOnBoot:
+        body.startMappingsOnBoot === undefined ? undefined : Boolean(body.startMappingsOnBoot),
     });
     sendJson(res, 200, { settings });
     return;
@@ -409,15 +443,30 @@ function openEventStream(app: App, req: http.IncomingMessage, res: http.ServerRe
   });
   res.write(': connected\n\n');
 
+  let backlog = false;
   const send = () => {
-    if (res.writableEnded) return;
-    res.write(`data: ${app.snapshotFrame()}\n\n`);
+    if (res.writableEnded || res.destroyed || backlog) return;
+    try {
+      // 客户端读得慢时丢弃中间帧，避免每个 tick 都往 socket 缓冲里堆数据。
+      backlog = !res.write(`data: ${app.snapshotFrame()}\n\n`);
+    } catch {
+      app.off('tick', send);
+      try {
+        res.destroy();
+      } catch {
+        /* already closed */
+      }
+    }
   };
-  send();
-  app.on('tick', send);
   const onClose = () => {
     app.off('tick', send);
   };
+  res.on('drain', () => {
+    backlog = false;
+  });
+  res.on('error', onClose);
+  send();
+  app.on('tick', send);
   req.on('close', onClose);
   res.on('close', onClose);
 }
@@ -431,35 +480,83 @@ function serveStatic(webDist: string | null, pathname: string, res: http.ServerR
     return;
   }
 
-  const relative = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
-  const candidate = path.resolve(webDist, relative);
-  if (!candidate.startsWith(path.resolve(webDist))) {
+  let relative: string;
+  try {
+    relative = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
+  } catch {
+    res.writeHead(400).end('Bad Request');
+    return;
+  }
+  if (relative.includes('\0')) {
+    res.writeHead(400).end('Bad Request');
+    return;
+  }
+
+  const root = path.resolve(webDist);
+  const candidate = path.resolve(root, relative);
+  // 必须比较「根目录 + 分隔符」，只做 startsWith(root) 会让 dist-evil 之类
+  // 的同级目录也被当成静态资源。
+  if (candidate !== root && !candidate.startsWith(root + path.sep)) {
     res.writeHead(403).end('Forbidden');
     return;
   }
 
+  const pipeFile = (file: string): void => {
+    const stream = fs.createReadStream(file);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      }
+      res.end('Failed to read static asset');
+    });
+    stream.pipe(res);
+  };
+
   if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
     const ext = path.extname(candidate).toLowerCase();
+    // theme-boot.js 是固定路径、非哈希资源；不能按 immutable 缓存一年。
+    const noCache = ext === '.html' || relative === 'theme-boot.js';
     const headers: http.OutgoingHttpHeaders = {
       'Content-Type': MIME[ext] ?? 'application/octet-stream',
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable',
+      'Cache-Control': noCache ? 'no-cache' : 'public, max-age=31536000, immutable',
     };
     res.writeHead(200, headers);
-    fs.createReadStream(candidate).pipe(res);
+    pipeFile(candidate);
     return;
   }
 
-  const index = path.join(webDist, 'index.html');
+  const index = path.join(root, 'index.html');
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
-  fs.createReadStream(index).pipe(res);
+  pipeFile(index);
+}
+
+/** 取 Host 头里的主机部分；PAC 生成与本地来源校验共用。 */
+function hostHeaderName(req: http.IncomingMessage): string {
+  const hostHeader = (req.headers.host ?? '').toLowerCase();
+  if (hostHeader.startsWith('[')) {
+    const end = hostHeader.indexOf(']');
+    return end >= 0 ? hostHeader.slice(0, end + 1) : hostHeader;
+  }
+  // 裸 IPv6（不规范但可能来自脚本）保留完整值，交给上层校验。
+  if (hostHeader.split(':').length > 2) return hostHeader;
+  return hostHeader.split(':')[0] ?? '';
 }
 
 function isLocalRequest(req: http.IncomingMessage): boolean {
-  const hostHeader = (req.headers.host ?? '').toLowerCase();
-  const hostname = hostHeader.startsWith('[')
-    ? hostHeader.slice(0, hostHeader.indexOf(']') + 1)
-    : hostHeader.split(':')[0];
+  const hostname = hostHeaderName(req);
   return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
+}
+
+/** 连接本身是否来自回环地址；Host 头不能代表这一点。 */
+function isLoopbackSocket(req: http.IncomingMessage): boolean {
+  const address = (req.socket.remoteAddress ?? '').toLowerCase();
+  return (
+    address === '127.0.0.1' ||
+    address.startsWith('127.') ||
+    address === '::1' ||
+    address === '::ffff:127.0.0.1' ||
+    address.startsWith('::ffff:127.')
+  );
 }
 
 function isTrustedOrigin(req: http.IncomingMessage): boolean {
@@ -475,13 +572,11 @@ function isTrustedOrigin(req: http.IncomingMessage): boolean {
 
 /**
  * `Host` / `Origin` 头可以被伪造：控制台被显式绑定到 `0.0.0.0` 时，局域网请求
- * 能带着 `Host: 127.0.0.1` 通过上面的校验。破坏性的电源路由因此额外要求连接
- * 本身来自回环地址。
+ * 能带着 `Host: 127.0.0.1` 通过上面的校验。所有 API/PAC 与电源路由都额外要求
+ * 连接本身来自回环地址。
  */
 function assertLoopbackSocket(req: http.IncomingMessage): void {
-  const address = req.socket.remoteAddress ?? '';
-  const loopback = address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
-  if (!loopback) throw new AppError('电源操作仅允许本机发起', 403);
+  if (!isLoopbackSocket(req)) throw new AppError('仅允许本机访问', 403);
 }
 
 async function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {

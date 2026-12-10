@@ -3,6 +3,7 @@ import type { VmPowerCompleted } from '../src/types';
 import {
   ACCOUNT_MAX_LENGTH,
   buildSelfCheck,
+  hashVmId,
   parseCursor,
   resolveVerification,
   validateAccount,
@@ -96,11 +97,18 @@ describe('parseCursor', () => {
 
 describe('resolveVerification', () => {
   const record: VerificationRecord = {
-    targetResourceId: ID,
+    vmId: hashVmId(ID),
     start: true,
     deallocate: false,
     acked: true,
   };
+
+  it('hashes the VM identifier instead of persisting the raw resource id', () => {
+    expect(hashVmId(ID)).toHaveLength(16);
+    expect(hashVmId(ID)).toBe(hashVmId(ID));
+    expect(hashVmId(ID)).not.toBe(ID);
+    expect(hashVmId(OTHER_ID)).not.toBe(hashVmId(ID));
+  });
 
   it('ignores a completion it has already processed', () => {
     expect(resolveVerification(record, ID, completed({ seq: 4 }), cursor(4))).toBeNull();
@@ -110,7 +118,7 @@ describe('resolveVerification', () => {
 
   it('marks a successful executed operation as verified and keeps the ack', () => {
     const next = resolveVerification(record, ID, completed({ seq: 5, action: 'deallocate' }), cursor(4));
-    expect(next?.record).toEqual({ targetResourceId: ID, start: true, deallocate: true, acked: true });
+    expect(next?.record).toEqual({ vmId: hashVmId(ID), start: true, deallocate: true, acked: true });
     expect(next?.cursor).toEqual({ bootId: BOOT, seq: 5 });
   });
 
@@ -144,12 +152,12 @@ describe('resolveVerification', () => {
 
   it('drops the record and the ack when the configured VM changed', () => {
     const next = resolveVerification(record, OTHER_ID, completed({ seq: 5, action: 'start' }), cursor(4));
-    expect(next?.record).toEqual({ targetResourceId: OTHER_ID, start: true, deallocate: false, acked: false });
+    expect(next?.record).toEqual({ vmId: hashVmId(OTHER_ID), start: true, deallocate: false, acked: false });
   });
 
   it('starts from a clean record when nothing was stored', () => {
     const next = resolveVerification(null, ID, completed({ seq: 1, action: 'start' }), null);
-    expect(next?.record).toEqual({ targetResourceId: ID, start: true, deallocate: false, acked: false });
+    expect(next?.record).toEqual({ vmId: hashVmId(ID), start: true, deallocate: false, acked: false });
     expect(next?.cursor).toEqual({ bootId: BOOT, seq: 1 });
   });
 });

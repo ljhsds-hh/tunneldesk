@@ -45,7 +45,9 @@ interface FormState {
   targetHost: string;
   targetPort: string;
   enabled: boolean;
+  autoStart: boolean;
   syncFirewall: boolean;
+  allowLanAccess: boolean;
 }
 
 const EMPTY_FORM: FormState = {
@@ -55,7 +57,9 @@ const EMPTY_FORM: FormState = {
   targetHost: '127.0.0.1',
   targetPort: '3389',
   enabled: true,
+  autoStart: true,
   syncFirewall: true,
+  allowLanAccess: false,
 };
 
 const B_LOCAL_TARGETS = new Set(['localhost', '127.0.0.1', '::1']);
@@ -96,6 +100,7 @@ export function MappingsPage() {
   const [deleting, setDeleting] = useState<Mapping | null>(null);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState<string | null>(null);
+  const [starting, setStarting] = useState<string | null>(null);
   const [health, setHealth] = useState<
     Record<string, { ok: boolean; ms: number; message: string; target: string }>
   >({});
@@ -171,7 +176,9 @@ export function MappingsPage() {
       targetHost: mapping.targetHost,
       targetPort: String(mapping.targetPort),
       enabled: mapping.enabled,
+      autoStart: mapping.autoStart,
       syncFirewall: mapping.syncFirewall,
+      allowLanAccess: mapping.allowLanAccess === true,
     });
     setFormError(null);
     setDrawerOpen(true);
@@ -216,7 +223,9 @@ export function MappingsPage() {
         targetHost: form.targetHost.trim(),
         targetPort,
         enabled: form.enabled,
+        autoStart: form.autoStart,
         syncFirewall: form.syncFirewall,
+        allowLanAccess: form.allowLanAccess,
       };
       if (editing) {
         await api.updateMapping(editing.id, payload);
@@ -241,6 +250,21 @@ export function MappingsPage() {
       await refresh();
     } catch (error) {
       toast((error as Error).message, 'error');
+    }
+  };
+
+  /** 被开机策略抑制的映射：手动建立监听，启用状态保持不变。 */
+  const startListening = async (mapping: Mapping) => {
+    if (starting) return;
+    setStarting(mapping.id);
+    try {
+      await api.startMapping(mapping.id);
+      toast(`「${mapping.name}」已开始监听`, 'ok');
+      await refresh();
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    } finally {
+      setStarting(null);
     }
   };
 
@@ -535,9 +559,25 @@ export function MappingsPage() {
 
         <div className="mapping__foot">
           <span className={`mapping__state${mapping.enabled && runtime.listening ? ' mapping__state--live' : ''}`}>
-            {mapping.enabled ? (runtime.listening ? '监听中' : '等待隧道') : '已停用'}
+            {mapping.enabled
+              ? runtime.listening
+                ? '监听中'
+                : runtime.suppressed
+                  ? '未启动'
+                  : '等待隧道'
+              : '已停用'}
           </span>
           <div className="mapping__badges">
+            {mapping.enabled && runtime.suppressed ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={starting === mapping.id}
+                onClick={() => void startListening(mapping)}
+              >
+                启动
+              </Button>
+            ) : null}
             {health[mapping.id] && health[mapping.id].target === `${mapping.targetHost}:${mapping.targetPort}` ? (
               <span title={health[mapping.id].message}>
                 <Badge tone={health[mapping.id].ok ? 'ok' : 'warn'} dot>
@@ -548,6 +588,11 @@ export function MappingsPage() {
             {mapping.syncFirewall && isBLocalTarget(mapping.targetHost) ? (
               <Badge tone="neutral">
                 <IconShield size={12} /> 防火墙同步
+              </Badge>
+            ) : null}
+            {mapping.allowLanAccess && isBLocalTarget(mapping.targetHost) ? (
+              <Badge tone="warn">
+                <IconShield size={12} /> 局域网放行
               </Badge>
             ) : null}
             <Toggle
@@ -799,6 +844,7 @@ export function MappingsPage() {
             <input
               className="input"
               value={form.name}
+              maxLength={80}
               onChange={(event) => setForm({ ...form, name: event.target.value })}
               placeholder="远程桌面"
             />
@@ -858,6 +904,22 @@ export function MappingsPage() {
 
           <div className="form__switch">
             <div>
+              <strong>随程序启动时自动监听</strong>
+              {form.autoStart ? (
+                <p>程序启动时自动建立监听；「设置 → 启动时自动监听映射」关闭时，这条设置不生效。</p>
+              ) : (
+                <p>程序启动时保持未启动，需要时在映射卡片上点「启动」。</p>
+              )}
+            </div>
+            <Toggle
+              checked={form.autoStart}
+              onChange={(next) => setForm({ ...form, autoStart: next })}
+              label="开机自动监听"
+            />
+          </div>
+
+          <div className="form__switch">
+            <div>
               <strong>在 B 上同步防火墙规则</strong>
               {!targetIsBLocal ? (
                 <p>目标地址不是 B 本机，B 上不需要开放端口，同步会被忽略（不会创建规则）。若这确实是 B 本机，请改填 127.0.0.1。</p>
@@ -872,6 +934,27 @@ export function MappingsPage() {
               disabled={!targetIsBLocal}
               onChange={(next) => setForm({ ...form, syncFirewall: next })}
               label="同步防火墙"
+            />
+          </div>
+
+          <div className="form__switch">
+            <div>
+              <strong>允许局域网直接访问 B 的该端口</strong>
+              {!targetIsBLocal ? (
+                <p>目标地址不是 B 本机，不会创建 B 侧规则，这个开关暂时无效。</p>
+              ) : form.allowLanAccess ? (
+                <p className="form__error">
+                  已允许 B 所在网络直接访问 {form.targetPort || '目标端口'}，不再限制为回环来源。仅在确认 B 的网络边界可信时开启。
+                </p>
+              ) : (
+                <p>默认只允许 127.0.0.1 / ::1 回环来源；端口映射通过 SSH 访问 B 本机，不需要对局域网开放。只有其他机器要直连 B 时才需要开启。</p>
+              )}
+            </div>
+            <Toggle
+              checked={form.allowLanAccess && targetIsBLocal}
+              disabled={!targetIsBLocal}
+              onChange={(next) => setForm({ ...form, allowLanAccess: next })}
+              label="允许局域网访问 B 端口"
             />
           </div>
 

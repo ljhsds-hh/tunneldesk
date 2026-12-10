@@ -63,11 +63,20 @@ describe('config sanitising', () => {
     expect(clampPort(3389, 22)).toBe(3389);
   });
 
-  it('forces localhost binding unless LAN access is enabled', () => {
+  it('forces loopback binding unless LAN access is enabled', () => {
     const current = defaultConfig().proxy;
     const updated = sanitizeProxy({ allowLan: false, bindAddress: '0.0.0.0' }, current);
-    expect(updated.bindAddress).toBe('0.0.0.0');
+    expect(updated.bindAddress).toBe('127.0.0.1');
     const lan = sanitizeProxy({ allowLan: true }, current);
     expect(lan.bindAddress).toBe('0.0.0.0');
+  });
+
+  it('returns to loopback when LAN access is turned off again', () => {
+    const current = defaultConfig().proxy;
+    const lan = sanitizeProxy({ allowLan: true }, current);
+    expect(lan.bindAddress).toBe('0.0.0.0');
+    const off = sanitizeProxy({ allowLan: false }, lan);
+    expect(off.allowLan).toBe(false);
+    expect(off.bindAddress).toBe('127.0.0.1');
   });
 });

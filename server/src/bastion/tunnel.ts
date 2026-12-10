@@ -120,7 +120,9 @@ export class AzTunnel extends EventEmitter {
     const key = stream === 'stdout' ? 'stdoutBuffer' : 'stderrBuffer';
     const combined = this[key] + chunk;
     const parts = combined.split(/\r\n|\n|\r/);
-    this[key] = parts.pop() ?? '';
+    const tail = parts.pop() ?? '';
+    // 没有换行的超长输出（异常 az 进程/乱码）只保留尾部，诊断面板本来也只展示限长行。
+    this[key] = tail.length > 16 * 1024 ? tail.slice(-16 * 1024) : tail;
     for (const part of parts) {
       const line = part.trim();
       if (line) this.emit('line', `[${this.label}] ${line}`);

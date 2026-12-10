@@ -105,6 +105,8 @@ export interface MappingRuntime {
   rateIn: number;
   rateOut: number;
   lastError: string | null;
+  /** 因开机策略没有自动监听，等待手动启动。 */
+  suppressed: boolean;
 }
 
 export interface Mapping {
@@ -118,6 +120,8 @@ export interface Mapping {
   enabled: boolean;
   autoStart: boolean;
   syncFirewall: boolean;
+  /** 是否显式允许 B 侧防火墙对局域网放行目标端口；默认 false（仅回环）。 */
+  allowLanAccess: boolean;
   /** 分组名；空字符串表示「未分组」。 */
   group: string;
   createdAt: string;
@@ -134,6 +138,8 @@ export interface ProxyRuntime {
   bytesOut: number;
   rateIn: number;
   rateOut: number;
+  /** 因开机策略没有自动启动，等待手动启动。 */
+  suppressed: boolean;
 }
 
 export type ProxyRoutingMode = 'all' | 'whitelist';
@@ -156,6 +162,7 @@ export interface FirewallRule {
   enabled: boolean;
   port: number | null;
   protocol: string | null;
+  remoteAddress: string | null;
 }
 
 export interface ProxyLog {
@@ -202,6 +209,9 @@ export interface AppSnapshot {
     hostKeyMismatch: { expected: string; actual: string } | null;
   };
   host: HostConfig | null;
+  /** 所有已配置主机；`host` 只是当前活动主机。 */
+  hosts: HostConfig[];
+  activeHostId: string | null;
   bastion: BastionSnapshot;
   mappings: Mapping[];
   /** 分组展示顺序（不含「未分组」）。 */

@@ -6,6 +6,7 @@ import {
   IconEdit,
   IconKey,
   IconLock,
+  IconPlus,
   IconRefresh,
   IconServer,
   IconShield,
@@ -26,7 +27,7 @@ import {
 } from '../ui';
 import { useApp } from '../App';
 import { BastionCard } from './BastionCard';
-import type { ConnectionType } from '../types';
+import type { ConnectionType, HostConfig } from '../types';
 
 const REMEDIATION = `# 在电脑 B 上以「管理员身份」打开 PowerShell，执行一次：
 New-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' \`
@@ -65,8 +66,12 @@ export function ConnectionPage() {
   const [reimportPassphrase, setReimportPassphrase] = useState('');
   const [reimporting, setReimporting] = useState(false);
   const [reimportError, setReimportError] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [switching, setSwitching] = useState<string | null>(null);
 
   const host = snap?.host ?? null;
+  const hosts = snap?.hosts ?? [];
+  const activeHostId = snap?.activeHostId ?? host?.id ?? null;
   const link = snap?.link;
   const online = link?.state === 'online';
   const bastionProfile = snap?.bastion.profile ?? null;
@@ -117,6 +122,7 @@ export function ConnectionPage() {
       setKeyFileName('');
       setPassphrase('');
       toast('主机已配置，密钥登录生效', 'ok');
+      setAdding(false);
       await refresh();
     } catch (err) {
       setError((err as Error).message);
@@ -189,6 +195,21 @@ export function ConnectionPage() {
       toast('正在建立 SSH 隧道…', 'info');
     } catch (err) {
       toast((err as Error).message, 'error');
+    }
+  };
+
+  /** 切换活动主机：会断开当前链路、重建监听并重新连接。 */
+  const switchHost = async (item: HostConfig) => {
+    if (item.id === activeHostId || switching) return;
+    setSwitching(item.id);
+    try {
+      await api.activateHost(item.id);
+      toast(`已切换到「${item.name}」，正在重新连接…`, 'info');
+      await refresh();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    } finally {
+      setSwitching(null);
     }
   };
 
@@ -347,6 +368,14 @@ export function ConnectionPage() {
         actions={
           host ? (
             <>
+              <Button
+                variant="ghost"
+                icon={<IconPlus />}
+                disabled={adding}
+                onClick={() => setAdding(true)}
+              >
+                新增主机
+              </Button>
               <Button variant="ghost" icon={<IconRefresh />} loading={testing} onClick={() => void test()}>
                 测试登录
               </Button>
@@ -366,12 +395,64 @@ export function ConnectionPage() {
 
       <BastionCard />
 
-      {!host ? (
+      {/* 只有一台主机时保持原样，不额外堆一张列表卡片。 */}
+      {hosts.length > 1 ? (
+        <Card className="panel">
+          <div className="card-head">
+            <div>
+              <h3>已配置主机</h3>
+              <p>端口映射与 B 侧防火墙规则只对当前主机生效；切换会断开当前链路并重新连接</p>
+            </div>
+            <Badge tone="neutral">{hosts.length} 台</Badge>
+          </div>
+          <div className="rules">
+            {hosts.map((item) => {
+              const active = item.id === activeHostId;
+              return (
+                <div key={item.id} className="rule-row">
+                  <span className={`dot ${active && online ? 'dot--ok' : 'dot--idle'}`} />
+                  <div className="rule-row__name">
+                    <strong>
+                      {item.name}
+                      {active ? ' · 当前主机' : ''}
+                    </strong>
+                    <span className="mono muted">
+                      {item.username}@{item.host}:{item.port}
+                    </span>
+                  </div>
+                  <div className="rule-row__tags">
+                    <Badge tone={active ? 'accent' : 'neutral'}>
+                      {item.connectionType === 'azure-bastion' ? 'Azure Bastion' : 'SSH 直连'}
+                    </Badge>
+                    {active ? (
+                      <Badge tone={online ? 'ok' : 'neutral'} dot>
+                        {online ? '在线' : '当前'}
+                      </Badge>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        loading={switching === item.id}
+                        disabled={switching !== null}
+                        onClick={() => void switchHost(item)}
+                      >
+                        切换
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      ) : null}
+
+      {!host || adding ? (
         <div className="grid grid--two grid--wide-left">
           <Card className="panel">
             <div className="card-head">
               <div>
-                <h3>首次配置</h3>
+                <h3>{host ? '新增主机' : '首次配置'}</h3>
                 <p>密码不会保存；也可以直接使用已有私钥</p>
               </div>
               <IconKey size={16} className="muted" />
@@ -417,6 +498,7 @@ export function ConnectionPage() {
                 <input
                   className="input"
                   value={form.name}
+                  maxLength={80}
                   onChange={(event) => setForm({ ...form, name: event.target.value })}
                   placeholder="电脑 B"
                 />
@@ -471,6 +553,7 @@ export function ConnectionPage() {
                     <input
                       className="input"
                       type="password"
+                      autoComplete="off"
                       value={form.password}
                       onChange={(event) => setForm({ ...form, password: event.target.value })}
                       placeholder="••••••••"
@@ -515,6 +598,7 @@ export function ConnectionPage() {
                     <input
                       className="input"
                       type="password"
+                      autoComplete="off"
                       value={passphrase}
                       onChange={(event) => setPassphrase(event.target.value)}
                       placeholder="无口令可留空"
@@ -527,6 +611,11 @@ export function ConnectionPage() {
                 <Button variant="primary" loading={saving} onClick={() => void submit()}>
                   配置并连接
                 </Button>
+                {host ? (
+                  <Button variant="ghost" onClick={() => setAdding(false)}>
+                    取消
+                  </Button>
+                ) : null}
               </div>
             </div>
           </Card>
@@ -827,6 +916,7 @@ export function ConnectionPage() {
             <input
               className="input"
               type="password"
+              autoComplete="off"
               value={reimportPassphrase}
               onChange={(event) => setReimportPassphrase(event.target.value)}
               placeholder="无口令可留空"
@@ -862,7 +952,12 @@ export function ConnectionPage() {
         }
       >
         <Field label="名称">
-          <input className="input" value={renameValue} onChange={(event) => setRenameValue(event.target.value)} />
+          <input
+            className="input"
+            value={renameValue}
+            maxLength={80}
+            onChange={(event) => setRenameValue(event.target.value)}
+          />
         </Field>
         <Field label="连接方式" hint="切换为 Azure Bastion 前需要先保存 Bastion 配置">
           <div className="segmented">

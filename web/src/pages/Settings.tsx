@@ -11,11 +11,26 @@ export function SettingsPage() {
   const [saving, setSaving] = useState(false);
 
   const reconnect = snap?.settings.reconnect ?? true;
+  const startProxyOnBoot = snap?.settings.startProxyOnBoot ?? true;
+  const startMappingsOnBoot = snap?.settings.startMappingsOnBoot ?? true;
 
   const setReconnect = async (value: boolean) => {
     try {
       await api.updateSettings({ reconnect: value });
       toast(value ? '自动重连已启用' : '自动重连已关闭', 'info');
+      await refresh();
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    }
+  };
+
+  const setBootOption = async (
+    patch: { startProxyOnBoot?: boolean; startMappingsOnBoot?: boolean },
+    message: string,
+  ) => {
+    try {
+      await api.updateSettings(patch);
+      toast(message, 'info');
       await refresh();
     } catch (error) {
       toast((error as Error).message, 'error');
@@ -119,6 +134,40 @@ export function SettingsPage() {
               <p>指数退避（1s → 30s），重连成功后自动恢复监听与防火墙规则。</p>
             </div>
             <Toggle checked={reconnect} onChange={(next) => void setReconnect(next)} label="自动重连" />
+          </div>
+          <div className="settings-toggle">
+            <div>
+              <strong>启动时自动启动代理</strong>
+              <p>关闭后，程序启动时代理保持未启动；需要时在「内网代理」点一次「启动代理」，不影响已有的端口映射。</p>
+            </div>
+            <Toggle
+              checked={startProxyOnBoot}
+              onChange={(next) =>
+                void setBootOption(
+                  { startProxyOnBoot: next },
+                  next ? '代理将随程序自动启动' : '代理不再随程序自动启动',
+                )
+              }
+              label="启动时自动启动代理"
+            />
+          </div>
+          <div className="settings-toggle">
+            <div>
+              <strong>启动时自动监听映射</strong>
+              <p>
+                关闭后，已启用的映射不会在启动时自动监听，需要逐条手动启动；单条映射还可以在编辑抽屉里取消「随程序启动时自动监听」。
+              </p>
+            </div>
+            <Toggle
+              checked={startMappingsOnBoot}
+              onChange={(next) =>
+                void setBootOption(
+                  { startMappingsOnBoot: next },
+                  next ? '映射将随程序自动监听' : '映射不再随程序自动监听',
+                )
+              }
+              label="启动时自动监听映射"
+            />
           </div>
           <div className="settings-row">
             <Field label="代理日志保留条数" hint="仅保存在内存，重启后清空">

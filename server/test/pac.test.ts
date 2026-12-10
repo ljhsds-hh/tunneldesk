@@ -13,6 +13,13 @@ describe('PAC generation', () => {
     expect(pac).not.toContain('TD_WHITELIST');
   });
 
+  it('uses the address the PAC client can actually reach', () => {
+    const pac = buildPacScript({ ...base, routingMode: 'all', port: 8888 }, '192.168.1.10');
+    expect(pac).toContain('var TD_PROXY = "PROXY 192.168.1.10:8888";');
+    const loopback = buildPacScript({ ...base, routingMode: 'all', port: 8888 }, '[::1]');
+    expect(loopback).toContain('var TD_PROXY = "PROXY 127.0.0.1:8888";');
+  });
+
   it('returns PROXY only for exact whitelist IPv4 addresses', () => {
     const pac = buildPacScript({
       ...base,

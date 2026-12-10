@@ -67,6 +67,9 @@ export const api = {
     request<{ mapping: unknown }>('/api/mappings', 'POST', input),
   testMapping: (id: string) =>
     request<{ ok: boolean; ms: number; message: string }>(`/api/mappings/${id}/test`, 'POST'),
+  /** 手动启动被开机策略抑制的映射（映射本身的启用状态不变）。 */
+  startMapping: (id: string) =>
+    request<{ runtime: unknown }>(`/api/mappings/${id}/start`, 'POST'),
   updateMapping: (id: string, input: Record<string, unknown>) =>
     request<{ mapping: unknown }>(`/api/mappings/${id}`, 'PATCH', input),
   deleteMapping: (id: string) => request<{ ok: boolean }>(`/api/mappings/${id}`, 'DELETE'),

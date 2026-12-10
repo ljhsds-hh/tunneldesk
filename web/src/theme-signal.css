@@ -29,7 +29,7 @@
   --radius-sm: 9px;
   --shadow-lg: 0 34px 80px -55px rgba(0, 0, 0, 0.95);
   --shadow-card: 0 24px 60px -50px rgba(0, 0, 0, 0.9);
-  --font: "Instrument Sans", "Segoe UI Variable Display", "Segoe UI", "MiSans",
+  --font: "Instrument Sans Variable", "Instrument Sans", "Segoe UI Variable Display", "Segoe UI", "MiSans",
     "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
   --mono: "IBM Plex Mono", "Cascadia Code", "JetBrains Mono", Consolas, monospace;
   --serif: "Instrument Serif", "Songti SC", "Noto Serif SC", "SimSun", serif;
