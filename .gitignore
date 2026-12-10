@@ -12,3 +12,6 @@ coverage/
 .vite/
 tools/*.local.*
 .workbuddy/
+# 设计稿、预览图与导出的分享包：本地参考资料，不入库
+design/
+.trae-html-share-packages/
